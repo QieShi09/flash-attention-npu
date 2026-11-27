@@ -945,7 +945,9 @@ def test_flash_attn_func_metadata_bsnd(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == 0  # default is metadata-free, same as v2/v3
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1017,9 +1019,11 @@ def test_flash_attn_varlen_func_metadata_tnd(
         window_size=WINDOW_SIZE,
         num_splits=1,
     )
-    assert len(metadata_spy) == 0  # default is metadata-free, same as v2/v3
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
-    # The AICPU metadata path stays reachable, it just has to be opted in.
+    # Explicitly enabling metadata adds one request on either device.
     output_meta = flash_attn_varlen_func(
         query,
         key,
@@ -1036,7 +1040,7 @@ def test_flash_attn_varlen_func_metadata_tnd(
         num_splits=1,
         disable_scheduler_metadata=False,
     )
-    assert len(metadata_spy) == 1
+    assert len(metadata_spy) == expected_default_calls + 1
     # Unused Q/KV tails are undefined in both paths; compare only used prefixes.
     for batch_idx in range(batch_size):
         q_start = q_offsets[batch_idx]
@@ -1062,7 +1066,7 @@ def test_flash_attn_varlen_func_metadata_tnd(
             num_splits=1,
             disable_scheduler_metadata=True,
         )
-        assert len(metadata_spy) == 1
+        assert len(metadata_spy) == expected_default_calls + 1
 
     # Physical offsets come from allocated lengths; compare only used prefixes.
     for batch_idx in range(batch_size):
@@ -1368,7 +1372,9 @@ def test_flash_attn_func_metadata_swa(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == 0  # default is metadata-free, same as v2/v3
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1428,7 +1434,9 @@ def test_flash_attn_func_metadata_softcap_scale(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == 0  # default is metadata-free, same as v2/v3
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1490,7 +1498,9 @@ def test_flash_attn_varlen_func_metadata_swa(
         window_size=window_size,
         num_splits=1,
     )
-    assert len(metadata_spy) == 0  # default is metadata-free, same as v2/v3
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
