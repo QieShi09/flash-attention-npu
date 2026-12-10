@@ -60,6 +60,7 @@ struct FAInferStaticTilingData {
     uint32_t batch;
     uint32_t firstBatchTaskNum;
     uint32_t totalTaskNum;
+    uint32_t shapeCoreNum;
     uint64_t mm1OutSize;
     uint64_t smOnlineOutSize;
     uint64_t mm2OutSize;
