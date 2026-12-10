@@ -115,8 +115,11 @@ FA950_PLAN_INLINE constexpr UbPlan KernelUbPlan(uint32_t dv, uint32_t qTile)
     if (dv == 512U && qTile == 128U) {
         return MakeUbPlanD512();
     }
-    if (dv > 128U && qTile == 128U) {
-        return MakeUbPlan(dv, OTmpStages(dv));
+    if (dv > 128U) {
+        const uint32_t stages = OTmpStages(dv);
+        if (MakeUbPlan(dv, stages).total <= UB_CAPACITY) {
+            return MakeUbPlan(dv, stages);
+        }
     }
     // Preserve the established small-query/DN layout and its pipeline depths.
     UbPlan u = MakeUbPlan(128U, 2U);

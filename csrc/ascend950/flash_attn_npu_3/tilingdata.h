@@ -159,6 +159,7 @@ struct FAInferTilingData {
     // Append combine-only metadata to preserve all main-attention field offsets.
     FdCombineTaskInfo fdCombineTaskInfo[MAX_FD_COMBINE_TASK_NUM];
     FdCombineCoreSchedule fdCombineCoreSchedules[MAX_FD_COMBINE_AIV_NUM];
+    uint32_t taskOrderMode = 0U;
 
     // Getter functions
     uint32_t get_numHeads() const
@@ -193,6 +194,10 @@ struct FAInferTilingData {
     uint32_t get_batch() const
     {
         return batch;
+    }
+    uint32_t get_taskOrderMode() const
+    {
+        return taskOrderMode;
     }
 
     uint32_t get_firstBatchTaskNum() const
