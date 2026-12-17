@@ -958,7 +958,8 @@ src_ascend950_v3 = glob.glob(os.path.join(ascend950_v3_dir, "flash_api.cpp"))
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "aicpu_launch.cpp"), recursive=True
 )
-src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd]
+ascend950_uniform = os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4/uniform_dispatch.cpp")
+src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd, ascend950_uniform]
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
@@ -982,7 +983,6 @@ src_ascend950_v4 = glob.glob(
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "aicpu_launch.cpp"), recursive=True
 )
-ascend950_uniform = os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4/uniform_dispatch.cpp")
 src_ascend950_v4 += [ascend950_bwd_entry, ascend950_d512_bwd, ascend950_uniform]
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend950_v4 += glob.glob(

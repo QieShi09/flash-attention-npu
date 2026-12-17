@@ -26,6 +26,7 @@
 #include "acl/acl.h"
 #include "fwd_dispatch.hpp"
 #include "tiling.cpp"
+#include "../uniform_host.hpp"
 #include "tilingdata.h"
 #include "fa_metadata_args.h"
 #include "device_triu_mask.h"
@@ -137,7 +138,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype int32");
         TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, paged table is not supported");
     }
-    TORCH_CHECK(seqused_k_.has_value() || is_varlen_kv, "950 backend (v3) requires seqused_k or cu_seqlens_k");
     if (seqused_k_.has_value()) {
         seqlens_k = *seqused_k_;
         CHECK_CONTIGUOUS(seqlens_k);
@@ -231,6 +231,9 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(layout_enum != FwdLayout::TND || paged_KV || k.size(0) == v.size(0),
                 "key and value must have the same TND token count");
+    const bool fullDense = layout_enum == FwdLayout::BSND && !paged_KV && !is_varlen_kv && !seqused_k_ &&
+                           !scheduler_metadata_ && kv_seqlen_allocated > 0;
+    TORCH_CHECK(seqused_k_ || is_varlen_kv || fullDense, "950 backend (v3) requires seqused_k or cu_seqlens_k");
     const bool empty_query = is_varlen_q && q.size(0) == 0 && seqlen_q == 0;
     TORCH_CHECK((seqlen_q > 0 || empty_query) && num_heads > 0,
                 "query sequence length and head count must be positive unless TND total_q=max_seqlen_q=0");
@@ -318,6 +321,36 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         auto lse = at::empty(return_softmax_lse ? std::vector<int64_t>{num_heads, 0} : std::vector<int64_t>{0},
                              q.options().dtype(at::kFloat));
         return {out, lse};
+    }
+
+    const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
+    const auto lseOptions = q.options().dtype(at::kFloat);
+    at::Tensor softmaxlse;
+    if (!return_softmax_lse) {
+        softmaxlse = at::empty({0}, lseOptions);
+    } else if (is_varlen_q) {
+        softmaxlse = at::empty({num_heads, sizes[0]}, lseOptions);
+    } else {
+        softmaxlse = at::empty({batch_size, num_heads, seqlen_q}, lseOptions);
+    }
+
+    const int64_t uniformK = is_varlen_q ? max_seqlen_k_.value_or(0) : kv_seqlen_allocated;
+    const bool packedFull = is_varlen_q && is_varlen_kv && !seqused_q_ && !seqused_k_ &&
+                            fa950_uniform::PackedFull(batch_size, seqlen_q, uniformK, q.size(0), k.size(0));
+    if ((fullDense || packedFull) && !scheduler_metadata_ && !paged_KV && !is_causal && !is_softcap &&
+        window_size_left == -1 && window_size_right == -1 && return_softmax_lse &&
+        fa950_uniform::Supported(q, k, v, batch_size, seqlen_q, uniformK, num_heads, num_heads_k)) {
+        fa950_uniform::Run(
+            q, k, v, out, softmaxlse, batch_size, seqlen_q, uniformK, num_heads, num_heads_k, softmax_scale,
+            num_splits == 0, blockDim, aclStream,
+            {"950/FA3/FAInfer",
+             FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, {"cu_seqlens_q", cu_seqlens_q}, {"cu_seqlens_k", cu_seqlens_k}),
+             FA_DFX_OUT(out, &softmaxlse), FA_DFX_ATTRS({"softmax_scale", softmax_scale}, {"num_splits", num_splits})});
+        return {out, softmaxlse};
+    }
+    if (fullDense) {
+        seqlens_k = at::full({batch_size}, kv_seqlen_allocated, q.options().dtype(at::kInt));
+        seqused_k_ = seqlens_k;
     }
 
     // ============================================================
@@ -450,8 +483,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
                                /* window_size_left= */ is_local ? window_size_left : 0,
                                /* window_size_right= */ is_local ? window_size_right : 0, is_varlen_q, is_bf16,
                                quantMode, batch_size, seqlen_q, num_heads, num_heads_k, head_size_q, head_size_v,
-                               softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q))), softcap,
-                               return_softmax_lse, layout_enum);
+                               softmax_scale, softcap, return_softmax_lse, layout_enum);
         ctx.flashDecodeFlag = flash_decode;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
 
@@ -480,12 +512,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // ============================================================
     // 8. Allocate output-side buffers on NPU
     // ============================================================
-    at::Tensor softmaxlse = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    if (return_softmax_lse && is_varlen_q) {
-        softmaxlse = at::empty({num_heads, sizes[0]}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    } else if (return_softmax_lse) {
-        softmaxlse = at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    }
     at::Tensor workspace;
     if (flashDecodeEnabled) {
         workspace =
@@ -543,7 +569,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     const bool enableDN =
         !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
 
-    const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
     const float scale_value = is_softcap ? 2.0f * softmax_scale / softcap : softmax_scale;
     const FwdLaunchArgs fwdArgs{
         is_bf16,

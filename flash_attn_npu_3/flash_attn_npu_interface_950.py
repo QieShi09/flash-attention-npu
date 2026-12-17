@@ -1062,6 +1062,21 @@ def get_scheduler_metadata(
     return scheduler_metadata
 
 
+def _can_use_uniform_forward(q, k, v, sq, sk, causal, window_size, softcap):
+    # Skip AICPU metadata only for full sequences. The host checks kernel index limits.
+    return (
+        q.dtype == torch.bfloat16
+        and not causal
+        and window_size[0] == window_size[1] == -1
+        and softcap == 0
+        and q.shape[-1] in (64, 128, 192, 256, 512)
+        and v.shape[-1] == q.shape[-1]
+        and sq > 0
+        and sk > 0
+        and (sq != 1 or q.shape[-2] <= 128 * k.shape[-2])
+    )
+
+
 def _training_forward(
     q,
     k,
@@ -1081,8 +1096,9 @@ def _training_forward(
     q_descale=None,
     k_descale=None,
     v_descale=None,
+    num_splits=1,
 ):
-    if seqused_k is None and cu_seqlens_q is None:
+    if seqused_k is None and cu_seqlens_q is None and scheduler_metadata is not None:
         kv_seqlen = k.shape[2] if layout == _LAYOUT_BNSD else k.shape[1]
         seqused_k = torch.full(
             (q.shape[0],),
@@ -1123,7 +1139,7 @@ def _training_forward(
         softcap,
         True,
         scheduler_metadata,
-        1,
+        num_splits if scheduler_metadata is None else 1,
         None,
         0,
         True,  # return_softmax_lse (needed by the backward)
@@ -1175,7 +1191,10 @@ class FlashAttnFunc(torch.autograd.Function):
         headdim_v = v.shape[3]
 
         layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
-        if scheduler_metadata is None:
+        if scheduler_metadata is None and not (
+            layout == _LAYOUT_BSND
+            and _can_use_uniform_forward(q, k, v, seqlen_q, seqlen_k, causal, window_size, softcap)
+        ):
             meta_cache_seqlens = torch.full(
                 (batch_size,), seqlen_k, dtype=torch.int32, device=q.device
             )
@@ -1212,6 +1231,7 @@ class FlashAttnFunc(torch.autograd.Function):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            num_splits=num_splits,
         )
         ctx.quant_mode = quant_mode
         ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -1306,9 +1326,21 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         _validate_varlen_query(q, cu_seqlens_q)
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
-        if scheduler_metadata is None:
+        batch_size = cu_seqlens_q.numel() - 1
+        if scheduler_metadata is None and not (
+            seqused_q is None
+            and seqused_k is None
+            and cu_seqlens_k is not None
+            and max_seqlen_q is not None
+            and max_seqlen_k is not None
+            and q.shape[0] == batch_size * max_seqlen_q
+            and k.shape[0] == batch_size * max_seqlen_k
+            and _can_use_uniform_forward(
+                q, k, v, max_seqlen_q, max_seqlen_k, causal, window_size, softcap
+            )
+        ):
             scheduler_metadata = _get_scheduler_metadata_op(
-                cu_seqlens_q.numel() - 1,
+                batch_size,
                 max_seqlen_q,
                 q.shape[1],
                 k.shape[1],
@@ -1347,6 +1379,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            num_splits=num_splits,
         )
         ctx.quant_mode = quant_mode
         ctx.save_for_backward(
