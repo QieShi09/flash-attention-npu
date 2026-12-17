@@ -26,6 +26,7 @@
 #include "acl/acl.h"
 #include "fwd_dispatch.hpp"
 #include "tiling.cpp"
+#include "../uniform_host.hpp"
 #include "tilingdata.h"
 #include "../attention_window.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
@@ -329,6 +330,42 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
             launchBlockDim = decodeTaskUpperBound;
         }
     }
+    at::Tensor softmaxlse;
+    if (return_lse && is_varlen_q) {
+        softmaxlse = at::empty({num_heads, sizes[0]}, at::device(at::kPrivateUse1).dtype(at::kFloat));
+    } else if (return_lse) {
+        softmaxlse = at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
+    } else {
+        softmaxlse = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
+    }
+
+    const float scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
+    const auto forward_attrs = FA_DFX_ATTRS(
+        {"causal", is_causal}, {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+        {"softmax_scale", scale}, {"softcap", softcap}, {"num_splits", num_splits}, {"max_seqlen_q", max_seqlen_q_},
+        {"max_seqlen_k", max_seqlen_k_});
+
+    const bool packedFull = layout_enum == FwdLayout::TND && is_varlen_kv && kv_is_cumulative && !seqused_q_ &&
+                            fa950_uniform::PackedFull(batch_size, declared_q_bound, declared_k, q.size(0), k.size(0));
+    const bool fixedCandidate = layout_enum == FwdLayout::BSND && !is_varlen_kv && !use_scheduler_metadata &&
+                                declared_q_bound == seqlen_q && declared_k == kv_seqlen_allocated;
+    const bool uniformForward =
+        (packedFull || fixedCandidate) && !scheduler_metadata_ && !paged_KV && !is_causal && !is_local && !is_softcap &&
+        return_lse && num_splits == 0 &&
+        fa950_uniform::Supported(q, k, v, batch_size, seqlen_q, declared_k, num_heads, num_heads_k);
+    auto runUniform = [&] {
+        fa950_uniform::Run(q, k, v, out, softmaxlse, batch_size, seqlen_q, declared_k, num_heads, num_heads_k, scale,
+                           true, blockDim, aclStream,
+                           {"950/FA4/FAInfer",
+                            FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, {"cu_seqlens_q", cu_seqlens_q},
+                                      {"cu_seqlens_k", cu_seqlens_k}, {"seqused_k", seqused_k_}),
+                            FA_DFX_OUT(out, &softmaxlse),
+                            fa_profile::ConcatAttrs(forward_attrs, FA_DFX_ATTRS({"return_lse", return_lse}))});
+    };
+    if (uniformForward && packedFull) {
+        runUniform();
+        return {out, softmaxlse};
+    }
     if (!use_scheduler_metadata) {
         // seqused_q caps the *used* Q lengths; the packed region layout stays on cu.
         at::Tensor seqused_q_cpu;
@@ -339,6 +376,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
             seqused_q_cpu = seqused_q_->to(at::Device(at::kCPU)).to(at::kInt).contiguous();
         }
         seqlens_k_cpu = seqlens_k.to(at::Device(at::kCPU));
+        bool fullDenseKV = true;
         int64_t min_q_seqlen = std::numeric_limits<int64_t>::max();
         int64_t max_q_seqlen = 0;
         int64_t max_kv_seqlen = 0;
@@ -358,9 +396,14 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
                 TORCH_CHECK(q_len <= static_cast<int64_t>(q_cu_ptr[batch_idx + 1]) - q_cu_ptr[batch_idx],
                             "seqused_q must lie within the allocated sequence length");
             }
+            fullDenseKV &= kv_len == kv_seqlen_allocated;
             min_q_seqlen = std::min(min_q_seqlen, q_len);
             max_q_seqlen = std::max(max_q_seqlen, q_len);
             max_kv_seqlen = std::max(max_kv_seqlen, kv_len);
+        }
+        if (uniformForward && fixedCandidate && fullDenseKV) {
+            runUniform();
+            return {out, softmaxlse};
         }
         const bool fd_shape_supported = !is_local && min_q_seqlen > 0 && max_q_seqlen <= 16 && max_kv_seqlen >= 1024 &&
                                         static_cast<uint64_t>(max_q_seqlen) * fdGroupSize <= 128;
@@ -370,8 +413,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
                                seqused_q_cpu.defined() ? &seqused_q_cpu : nullptr, &seqlens_k_cpu, paged_KV,
                                page_block_size, num_blocks, max_num_blocks_per_seq, is_causal, is_local,
                                is_local ? window_size_left : 0, is_local ? window_size_right : 0, is_varlen_q, is_bf16,
-                               batch_size, seqlen_q, num_heads, num_heads_k, head_size_q, head_size_v,
-                               softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q))), softcap,
+                               batch_size, seqlen_q, num_heads, num_heads_k, head_size_q, head_size_v, scale, softcap,
                                return_lse, layout_enum, quantMode);
         ctx.qTokenOffsets = q_cu_ptr;
         // With both KV inputs, the host has copied only the used lengths. The kernel can read cu_seqlens_k.
@@ -415,15 +457,6 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         workspace = at::empty({static_cast<int64_t>(workspaceSize)}, at::device(at::kPrivateUse1).dtype(at::kByte));
     }
 
-    at::Tensor softmaxlse;
-    if (return_lse && is_varlen_q) {
-        softmaxlse = at::empty({num_heads, sizes[0]}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    } else if (return_lse) {
-        softmaxlse = at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    } else {
-        softmaxlse = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    }
-
     // ============================================================
     // 9. Static scheduling and per-call execution data have separate device ABIs.
     // ============================================================
@@ -434,16 +467,11 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     launchRuntime.blockSize = page_block_size;
     launchRuntime.maxNumBlocksPerBatch = max_num_blocks_per_seq;
     launchRuntime.maskType = is_local ? 2U : (is_causal ? 1U : 0U);
-    const float scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
     launchRuntime.scaleValue = softcap > 0.0f ? 2.0f * scale / softcap : scale;
     launchRuntime.softcapValue = softcap;
     launchRuntime.windowSizeLeft = window_size_left;
     launchRuntime.windowSizeRight = window_size_right;
     launchRuntime.allowFlashDecode = flashDecodeEnabled;
-    const auto forward_attrs = FA_DFX_ATTRS(
-        {"causal", is_causal}, {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
-        {"softmax_scale", scale}, {"softcap", softcap}, {"num_splits", num_splits}, {"max_seqlen_q", max_seqlen_q_},
-        {"max_seqlen_k", max_seqlen_k_});
     if (use_scheduler_metadata && quantMode == 0) {
         runtime_dev = at::empty({static_cast<int64_t>(sizeof(FAInferRuntimeData))}, q.options().dtype(at::kByte));
     }

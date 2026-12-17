@@ -271,7 +271,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
     }
 
     // Segmented == false compiles to the plain single-tile PV pipeline.
-    template <bool Segmented = false, class TensorB, class TensorC>
+    template <bool Segmented = false, bool Resident = false, class TensorB, class TensorC>
     __aicore__ inline void
     operator()(TensorB& gBTensor, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
                GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx, uint32_t pipelineTileSeq,
@@ -280,7 +280,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                Arch::CrossCoreFlag softmaxReadyFlag, Arch::CrossCoreFlag pvReadyFlag, uint64_t prefixSumL0AStages,
                uint64_t prefixSumL0BStages, bool d512PieceDelivery = false, uint32_t pL1Offset = 0U,
                uint32_t rowOffset = 0U, uint32_t totalRows = 0U, bool firstSegment = true, bool lastSegment = true,
-               uint32_t segIdx = 0U, uint32_t segTotal = 1U)
+               uint32_t segIdx = 0U, uint32_t segTotal = 1U, bool reuseKV = false)
     {
         using CopyL0CToDst = typename TileCopy_::template CopyL0CToDst<TensorC>;
         CopyL0CToDst copyL0CToDst;
@@ -294,7 +294,12 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         uint32_t kvTileStart = kvSTileIdx * kvSBaseTile;
         // Rotate V buffers across segments without changing the single-tile path.
         uint32_t l1BBufId = Segmented ? (pipelineTileSeq * segTotal + segIdx) % l1BBufNum : pipelineTileSeq % l1BBufNum;
-        uint32_t l1BEventId = l1BBufId + 3;
+        // Match the K slots in the dense resident pipeline. Keep all
+        // dependency events even when this task can omit the V transfer.
+        if constexpr (Resident) {
+            l1BBufId = kvSTileIdx;
+        }
+        uint32_t l1BEventId = (Resident ? l1BBufId % 2 : l1BBufId) + 3;
         uint32_t l1ABufId = pipelineTileSeq % l1ABufNum;
 
         auto l1BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL1B>(curBaseTileSize, embedPhysical);
@@ -444,7 +449,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                           repeatParams);
                     }
                 }
-            } else {
+            } else if (!Resident || !reuseKV) {
                 auto gBTensorTlaTile =
                     GetTile(gBTensor, tla::MakeCoord(kvTileStart, 0), tla::MakeShape(curBaseTileSize, embed));
                 copyGmToL1B(l1BTensorTlaTile, gBTensorTlaTile);

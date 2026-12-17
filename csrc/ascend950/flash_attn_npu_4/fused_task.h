@@ -334,6 +334,10 @@ FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group
     headIndex = tail ? index - shape.fullTasks : headIndex;
     qTileIndex = tail ? shape.fullBlocks : qTileIndex;
     const uint32_t tile = tail ? shape.headsPerTailTask : shape.headsPerFullTask;
+    // Single-head tasks and whole KV groups have no intra-group tail.
+    if (tile == 1U || tile == group) {
+        return {qTileIndex, headIndex * tile, tile};
+    }
     if (tile > group) {
         const uint32_t first = headIndex * tile;
         const uint32_t remaining = kvHeads * group - first;
@@ -343,6 +347,75 @@ FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group
     const uint32_t offset = headIndex % tasksPerGroup * tile;
     const uint32_t remaining = group - offset;
     return {qTileIndex, headIndex / tasksPerGroup * group + offset, remaining < tile ? remaining : tile};
+}
+
+// Positions are in tokens, not elements. Used lengths bound computation,
+// while the physical starts include any unused storage in earlier batches.
+struct BatchCursor {
+    Shape shape;
+    uint32_t index, firstTask, endTask;
+    uint32_t qLength, kvLength;
+    uint64_t qStart, kvStart;
+};
+
+// Element strides are constant for a launch. Region strides convert the
+// token prefix to a batch base, including the head planes of BNSD.
+struct TaskLayout {
+    uint32_t qTile, group, kvHeads, order;
+    uint64_t qRegion, qRow, qHead, kRegion, kHead, vRegion, vHead;
+    uint32_t oRow, oHead, lseRegion, lseHead;
+    uint32_t blocksPerBatch, pagedRows;
+};
+
+// The producer fills the ring slot directly. Delayed PV and rescale read
+// that same slot even if the batch cursor has moved to the next sequence.
+struct TaskDesc {
+    uint32_t qSTileStart, qSBlockSize, qNBlockSize, rowNum;
+    uint32_t segmentRows, segmentCount;
+    bool lastUnit;
+#if !defined(__DAV_VEC__)
+    uint64_t gmOffsetQ, gmOffsetK, gmOffsetV, blockBOffset;
+    uint32_t kShapeRow, segmentHeads;
+#endif
+#if !defined(__DAV_CUBE__)
+    uint64_t gmOffsetO, lseOffset;
+    uint32_t qSeqlen, statsSlot, kvSLoopCount, fullyMaskedRowsPerHead, partialId;
+    int32_t delStartRow, delEndRow;
+    bool writePartial;
+#endif
+};
+
+template <bool IsDN>
+FA950_TASK_INLINE void MapTask(TaskDesc& t, const TaskLayout& layout, const BatchCursor& batch, uint32_t taskIdx,
+                               uint32_t headOffset)
+{
+    const auto coord = Decode(batch.shape, taskIdx - batch.firstTask, layout.group, layout.kvHeads, layout.order);
+    const uint32_t head = coord.firstHead + headOffset;
+    t.qSTileStart = coord.qTileIndex * layout.qTile;
+    const uint32_t rowsLeft = batch.qLength - t.qSTileStart;
+    t.qSBlockSize = rowsLeft < layout.qTile ? rowsLeft : layout.qTile;
+    // DN issues one group per unit. ND loads all segments of a merged
+    // task together, then processes one segment per KV head.
+    t.qNBlockSize = IsDN && coord.heads > layout.group ? layout.group : coord.heads;
+    t.lastUnit = headOffset + t.qNBlockSize == coord.heads;
+    t.rowNum = t.qSBlockSize * t.qNBlockSize;
+    t.segmentCount = t.qNBlockSize > layout.group ? t.qNBlockSize / layout.group : 1U;
+    const uint32_t segmentHeads = t.qNBlockSize / t.segmentCount;
+    t.segmentRows = t.qSBlockSize * segmentHeads;
+#if !defined(__DAV_VEC__)
+    t.segmentHeads = segmentHeads;
+    const uint32_t kvHead = head / layout.group;
+    t.gmOffsetQ = batch.qStart * layout.qRegion + t.qSTileStart * layout.qRow + head * layout.qHead;
+    t.gmOffsetK = batch.kvStart * layout.kRegion + kvHead * layout.kHead;
+    t.gmOffsetV = batch.kvStart * layout.vRegion + kvHead * layout.vHead;
+    t.blockBOffset = uint64_t(batch.index) * layout.blocksPerBatch;
+    t.kShapeRow = layout.pagedRows ? layout.pagedRows : batch.kvLength;
+#endif
+#if !defined(__DAV_CUBE__)
+    t.qSeqlen = batch.qLength;
+    t.gmOffsetO = (batch.qStart + t.qSTileStart) * layout.oRow + uint64_t(head) * layout.oHead;
+    t.lseOffset = batch.qStart * layout.lseRegion + uint64_t(head) * layout.lseHead + t.qSTileStart;
+#endif
 }
 } // namespace fa950_task
 

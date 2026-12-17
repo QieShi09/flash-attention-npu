@@ -294,14 +294,14 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                                                intriParams);
     }
 
-    template <class TensorB, class TensorC>
-    __aicore__ inline void operator()(TensorB& gBTensor, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
-                                      GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx,
-                                      uint32_t kvSTileRelIdx, uint32_t kvSeqlenTriDown, uint32_t kvHeads,
-                                      uint32_t kvNumTokens, uint32_t kvSBaseTile, uint32_t isShrink,
-                                      uint32_t globalWindowSize, uint32_t localWindowSize, uint32_t qSBlockSize,
-                                      uint32_t qNBlockSize, Arch::CrossCoreFlag qkReadyFlag,
-                                      uint64_t prefixSumL0AStages, uint64_t prefixSumL0BStages, QueryL1Slot qSlot)
+    template <bool Resident = false, class TensorB, class TensorC>
+    __aicore__ inline void
+    operator()(TensorB& gBTensor, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
+               GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx, uint32_t kvSTileRelIdx,
+               uint32_t kvSeqlenTriDown, uint32_t kvHeads, uint32_t kvNumTokens, uint32_t kvSBaseTile,
+               uint32_t isShrink, uint32_t globalWindowSize, uint32_t localWindowSize, uint32_t qSBlockSize,
+               uint32_t qNBlockSize, Arch::CrossCoreFlag qkReadyFlag, uint64_t prefixSumL0AStages,
+               uint64_t prefixSumL0BStages, QueryL1Slot qSlot, bool reuseKV = false, bool reuseQ = false)
     {
         using CopyL0CToDst = typename TileCopy_::template CopyL0CToDst<TensorC>;
         CopyL0CToDst copyL0CToDst;
@@ -314,8 +314,10 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         uint32_t embedPhysical = RoundUp(embed, C0_ELEMS);
         uint32_t curBaseTileSize = actualOriShape[1];
 
-        uint32_t l1BBufId = kvSTileRelIdx % l1BBufNum;
-        uint32_t l1BEventId = l1BBufId + 1;
+        // The resident path indexes storage by KV position. Slots with the
+        // same parity still share the existing ping/pong dependency chain.
+        uint32_t l1BBufId = Resident ? kvSTileIdx : kvSTileRelIdx % l1BBufNum;
+        uint32_t l1BEventId = (Resident ? l1BBufId % 2 : l1BBufId) + 1;
 
         auto l1ALayoutTla = tla::MakeLayout<ElementB, LayoutTagL1B>(embedPhysical, rowNum);
         auto l1ATensorTla = tla::MakeTensor(GetL1ATensor(qSlot.index), l1ALayoutTla, Arch::PositionL1{});
@@ -485,7 +487,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                               repeatParams);
                         }
                     }
-                } else {
+                } else if (!Resident || !reuseKV) {
                     auto gBTensorTlaTile =
                         GetTile(gBTensor, tla::MakeCoord(kvL0Start, 0), tla::MakeShape(l0TileNAct, embed));
                     copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
@@ -514,7 +516,9 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                         GetTile(l1ATensorTla, tla::MakeCoord(kL0Itr * l0TileKStep, mL0Itr * L0_TILE_M),
                                 tla::MakeShape(l0TileKAct, l0TileMAct));
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
-                    copyL1ToL0B(l0BTensorTla, l1ATensorTlaTile);
+                    if (!reuseQ) {
+                        copyL1ToL0B(l0BTensorTla, l1ATensorTlaTile);
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
                     // first consumption of this tile's K: only now wait for the ND2NZ to land
                     if ((mL0Itr == 0) && (kL0Itr == 0)) {

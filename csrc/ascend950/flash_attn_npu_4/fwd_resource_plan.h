@@ -171,7 +171,40 @@ FA950_PLAN_INLINE constexpr uint32_t QueryTileForTasks(uint32_t d, uint32_t dv, 
 // L1 以 256 KB 为粒度分成两个 bank：同一 bank 上并发读(MTE1 -> L0) + 写(MTE2 -> L1) 会产生 bank 冲突，
 // 因此 double buffer 的 ping/pong 默认交替分居两个 bank。
 constexpr uint32_t L1_BANK_BYTES = 256U * 1024U;
-constexpr uint32_t L1_MAX_COPIES = 4U; // q/k/v 最多 2 份 copy，p 最多 3 份
+constexpr uint32_t L1_MAX_COPIES = 4U; // K/V may stay resident across query tiles.
+
+// The dense BF16 schedule uses one 128-row tile for Q, K and V. Reserve
+// the P pipeline first. Prefer two Q and two streaming KV slots when they
+// fit, then spend the remaining L1 on whole KV pairs for resident heads.
+struct UniformPlan {
+    uint32_t qSlots, streamSlots, residentSlots;
+    uint32_t tileBytes, pBytes;
+    bool pieces;
+};
+
+FA950_PLAN_INLINE constexpr UniformPlan PlanUniform(uint32_t width)
+{
+    constexpr uint32_t pBytes = 128U * 128U * 2U;
+    constexpr uint32_t left = L1_CAPACITY - P_STAGES * pBytes;
+    const uint32_t tile = 128U * width * 2U;
+    const uint32_t q = 6U * tile <= left ? 2U : 1U;
+    const uint32_t pairs = tile && left >= tile * q ? (left - tile * q) / (2U * tile) : 0U;
+    return {q,
+            pairs < 2U ? pairs : 2U,
+            pairs < L1_MAX_COPIES ? pairs : L1_MAX_COPIES,
+            tile,
+            pBytes,
+            KernelUbPlan(width, 128U).loBytes < KernelUbPlan(width, 128U).goBytes};
+}
+
+enum class UniformMode : uint32_t {
+    Generic,
+    Decode,
+    SplitDecode,
+    Prefill,
+    FullPrefill,
+    ResidentPrefill
+};
 
 // off[t][i]：第 t 个 L1 buffer（依次为 q/k/p/v）第 i 份 copy 的字节偏移。
 struct L1Plan {

@@ -328,7 +328,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    // D512 positional causal/SWA visibility: Q/K positions are compared in
+    // Positional causal/SWA visibility: Q/K positions are compared in
     // registers, so no mask GM read and no mask UB handle exist on this path.
     // qTileCenterStart is the bottom-right aligned center of the tile's first
     // logical row; kvSStartIdx is this KV tile's first column. qRow advances
@@ -336,11 +336,11 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
     // per-token center sequence. Window bounds are normalized to the effective
     // lengths by the caller. This operator only runs with a single-slot P plan.
     template <bool IsSwa = false, class TensorP>
-    __aicore__ inline void RunPositionalD512(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
-                                             uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
-                                             Arch::CrossCoreFlag softmaxReadyFlag, int32_t qTileCenterStart,
-                                             uint32_t kvSStartIdx, uint32_t qSBlockSize, uint32_t qNBlockSize,
-                                             int32_t windowLeft = 0, int32_t windowRight = 0)
+    __aicore__ inline void RunPositional(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
+                                         uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
+                                         Arch::CrossCoreFlag softmaxReadyFlag, int32_t qTileCenterStart,
+                                         uint32_t kvSStartIdx, uint32_t qSBlockSize, uint32_t qNBlockSize,
+                                         int32_t windowLeft = 0, int32_t windowRight = 0)
     {
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
         uint32_t subBlockNum = AscendC::GetSubBlockNum();

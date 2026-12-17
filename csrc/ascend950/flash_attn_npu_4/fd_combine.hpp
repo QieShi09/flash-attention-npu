@@ -195,6 +195,54 @@ class FlashDecodeCombine950 {
 #endif
     }
 
+    // Each AIV owns one tile of rows. FP32 partials must fit in the
+    // combine UB, and a tile must never cross the two producers' LSE slabs.
+    template <uint32_t Dim, bool Dn>
+    __aicore__ inline void RunUniform(AscendC::GlobalTensor<float> partialO, AscendC::GlobalTensor<float> partialLse,
+                                      AscendC::GlobalTensor<ElementO> output, AscendC::GlobalTensor<float> outputLse,
+                                      uint32_t groups, uint32_t splits, uint32_t group, uint32_t hq, uint32_t hk,
+                                      uint32_t lseHeadStride)
+    {
+#ifdef __DAV_VEC__
+        AscendC::SetAtomicNone();
+        constexpr uint32_t dim = Dim;
+        constexpr uint32_t alignment = Dn ? 32U : 8U;
+        const uint32_t splitRow = RoundUp(group, alignment) / 2;
+        static_assert(MAX_ROW_TILE == 8 && Dim <= MAX_HEAD_DIM && Dim % FLOATS_PER_BLOCK == 0);
+        constexpr uint32_t rows = MAX_O_INPUT_ELEMS / Dim;
+        const uint32_t rowTile = alignment >= 16U && splits <= rows / 8U ? 8U
+                                 : splits <= rows / 4U                   ? 4U
+                                 : splits <= rows / 2U                   ? 2U
+                                                                         : 1U;
+        const uint32_t perGroup = CeilDiv(group, rowTile);
+        const uint32_t aivs = AscendC::GetBlockNum() * AscendC::GetSubBlockNum();
+        for (uint32_t t = AscendC::GetBlockIdx(); t < groups * perGroup; t += aivs) {
+            uint32_t g = t / perGroup;
+            uint32_t rowStart = (t % perGroup) * rowTile;
+            uint32_t rowCount = Min(group - rowStart, rowTile);
+            uint32_t b = g / hk;
+            uint32_t head = (g % hk) * group;
+            const uint64_t offset = (uint64_t(g) * splits * group + rowStart) * dim;
+            PrepareWeights(partialLse, g * splits, splits, RoundUp(splits, FLOATS_PER_BLOCK), rowStart >= splitRow,
+                           rowStart % splitRow, rowCount, FLOATS_PER_BLOCK, 64U);
+            StoreLse(outputLse, rowStart, rowCount, 1, head, b, lseHeadStride,
+                     lseHeadStride == 1 ? uint64_t(b) * hq : 0);
+            AscendC::Duplicate(oAccUb_, 0.F, rowCount * dim);
+            AscendC::PipeBarrier<PIPE_V>();
+            LoadPartials(partialO, offset, splits, rowCount, dim, dim, group);
+            AccumulatePartials((__ubuf__ float*)oAccUb_.GetPhyAddr(), (__ubuf__ float*)oInputUb_.GetPhyAddr(),
+                               (__ubuf__ float*)weightUb_.GetPhyAddr(), splits, rowCount, dim, dim, dim,
+                               FLOATS_PER_BLOCK);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(oOutUb_, oAccUb_, AscendC::RoundMode::CAST_RINT, rowCount * dim);
+            AscendC::PipeBarrier<PIPE_V>();
+            StoreOutput(output, oOutUb_, rowStart, rowCount, 1, head, b, hq, dim, dim);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+#endif
+    }
+
   private:
     // Preserve the original mapping and DMA/VF sequence for small or uniform
     // workloads selected by the host policy. All AIVs have passed SyncAll.
