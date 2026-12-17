@@ -374,7 +374,7 @@ class FAIKernel950 {
         const bool tinyKvFusion = faiTilingData->maxKvSeqlen <= kvBaseTile_;
         fa950_task::Shape taskShape =
             fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
-                                  qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
+                                  qFormat != Format::TND, flashDecodeFlag_ != 0U, FusedGroups, tinyKvFusion);
         if constexpr (qFormat == Format::TND) {
             qPhysicalSeqlen =
                 static_cast<int64_t>(gActualQseqlen.GetValue(curBatch + 1) - gActualQseqlen.GetValue(curBatch));
@@ -467,9 +467,9 @@ class FAIKernel950 {
                 // equal actual lengths (including seqUsed) reuse the geometry
                 // instead of re-deriving the tile rules on every batch.
                 if (qSeqlen != previousQSeqlen) {
-                    taskShape =
-                        fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount,
-                                              coreNum, qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
+                    taskShape = fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_,
+                                                      batchCount, coreNum, qFormat != Format::TND,
+                                                      flashDecodeFlag_ != 0U, FusedGroups, tinyKvFusion);
                 }
                 curTotalTaskNum += taskShape.totalTasks;
             }
@@ -486,10 +486,9 @@ class FAIKernel950 {
             uint32_t qRowsInTask;
             if (flashDecodeFlag_ != 0U) {
                 // FD base blocks are enumerated by the classic host schedule.
-                uint32_t curQNBlockTile =
-                    GetQNBlockTile(static_cast<uint32_t>(qSeqlen), groupSize, qBaseTile_ < Q_M_TILE_MAX);
-                uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
-                uint32_t qNTaskNum = qNBlockNumPerGroup * kvHeads_;
+                const uint32_t curQNBlockTile = taskShape.fullHeadTile;
+                const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
+                const uint32_t qNTaskNum = taskShape.fullHeadTasks;
                 qSTileIdx = taskIdxCurBatch / qNTaskNum;
                 uint32_t qNBlockIdx = taskIdxCurBatch - qSTileIdx * qNTaskNum;
                 uint32_t qNBlockIdxInGroup = qNBlockIdx % qNBlockNumPerGroup;

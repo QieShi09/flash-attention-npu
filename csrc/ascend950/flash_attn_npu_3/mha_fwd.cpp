@@ -440,9 +440,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         }
         const bool fd_shape_supported =
             !is_local && paged_KV && is_varlen_q && min_q_seqlen > 0 && max_q_seqlen <= 16 && max_kv_seqlen >= 1024;
-        // The tiler applies the small-task gate after building the same merged
-        // Q-head tasks as the normal FA path.  Do not pre-gate with num_heads,
-        // which would over-count GQA/MQA tasks and incorrectly disable FD.
+        // The tiler applies the small-task gate after building the FD base tasks.
+        // Gating on num_heads would over-count grouped heads and incorrectly disable FD.
         const bool flash_decode = num_splits != 1 && fd_shape_supported;
 
         fill_inference_context(ctx, scratch, q, k, v, is_varlen_q ? &cu_seqlen_q_cpu : nullptr,

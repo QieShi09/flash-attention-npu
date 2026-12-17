@@ -146,7 +146,11 @@ test_cases = [
     (torch.float16, 2, 512, 1, 1, 1024, 128, 1, 128, True, "TND", True, -1, -1, 0.0, 0, False),
     # fp16 paged TND, B1 H96x2 Sq4 Sk8191 D1 causal ns0
     (torch.float16, 1, 96, 2, 4, 8191, 1, 1, 128, True, "TND", False, -1, -1, 0.0, 0, False),
-    # Active FD with the same Q-head merge policy as normal FA.
+    # One-row odd GQA uses two FD tasks per KV head, including after batch transitions.
+    (torch.float16, 1, 3, 1, 1, 4096, 128, 1, 128, False, "TND", False, -1, -1, 0.0, 0, False),
+    (torch.bfloat16, 3, 5, 1, 1, 4096, 128, 1, 128, False, "TND", False, -1, -1, 0.0, 2, False),
+    # Too many FD base tasks: fall back to normal one-row odd head grouping.
+    (torch.float16, 17, 3, 1, 1, 4096, 128, 1, 128, False, "TND", False, -1, -1, 0.0, 0, False),
     # Full merged block: group_size=8, qNBlockTile=8.
     (torch.bfloat16, 1, 8, 1, 4, 4096, 64, 1, 128, False, "TND", False, -1, -1, 0.0, 4, False),
     # Tail merged block: group_size=5, qNBlockTile=4, block sizes are 4 and 1.

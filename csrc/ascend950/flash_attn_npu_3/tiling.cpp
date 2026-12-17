@@ -10,13 +10,13 @@
 #include <stdexcept>
 #include <vector>
 #include "tilingdata.h"
+#include "fused_task.h"
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
 
 namespace optiling {
 const uint32_t SIZE_OF_16BIT = 2;
 const uint32_t SIZE_OF_32BIT = 4;
-const uint32_t N_SPLIT_HELPER = 2;
 const uint32_t MAX_KV_STACK_LEN = 512;
 const uint32_t Q_TILE_CEIL = 128;
 const uint32_t WORKSPACE_BLOCK_SIZE_DB = Q_TILE_CEIL * MAX_KV_STACK_LEN;
@@ -120,19 +120,7 @@ FAInferTiling::FAInferTiling(const FAInferContext& faInfo) : faInfo_(faInfo) {}
 
 uint32_t FAInferTiling::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
 {
-    uint32_t qRowNumCeil = Q_TILE_CEIL;
-    uint32_t qNBlockTile = (qSeqlen != 0) ? (qRowNumCeil / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;
-    if (GetQSBlockTile(faInfo_.maxKvSeqlen) < Q_TILE_CEIL && qSeqlen != 0) {
-        constexpr uint32_t MAX_M_FOR_LARGE_D = Q_TILE_CEIL / 2U;
-        uint32_t maxQNBlockTile = std::max(MAX_M_FOR_LARGE_D / qSeqlen, 1U);
-        qNBlockTile = std::min(qNBlockTile, maxQNBlockTile);
-    }
-    qNBlockTile = std::min(qNBlockTile, groupSize);
-    if (qNBlockTile > N_SPLIT_HELPER) {
-        qNBlockTile = qNBlockTile / N_SPLIT_HELPER * N_SPLIT_HELPER;
-    }
-    qNBlockTile = std::max(qNBlockTile, static_cast<uint32_t>(1));
-    return qNBlockTile;
+    return fa950_task::LegacyHeadTile(qSeqlen, groupSize, qBaseTile_);
 }
 
 uint32_t FAInferTiling::GetQSBlockTile(int64_t kvSeqlen)
@@ -386,6 +374,7 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     tiling.fdPartialCapacity = (bfdMax == 0U || cfdMax == 0U) ? 0U : bfdMax + cfdMax - 1U;
 
     std::vector<FdBaseTaskHost> bases;
+    uint32_t firstBatchBases = 0U;
     const uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; ++batchIdx) {
         uint32_t qLen = static_cast<uint32_t>(faInfo_.qSeqlenList[batchIdx]);
@@ -402,6 +391,9 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
         const uint32_t qNBlockTile = GetQNBlockTile(qLen, groupSize);
         const uint32_t qNBlockNumPerGroup = (groupSize + qNBlockTile - 1U) / qNBlockTile;
         const uint32_t qNTaskNum = qNBlockNumPerGroup * faInfo_.kvHeads;
+        if (batchIdx == 0) {
+            firstBatchBases = qTileNum * qNTaskNum;
+        }
         for (uint32_t qTileIdx = 0; qTileIdx < qTileNum; ++qTileIdx) {
             const uint32_t qRows = std::min(qTile, qLen - qTileIdx * qTile);
             for (uint32_t qNTask = 0; qNTask < qNTaskNum; ++qNTask) {
@@ -532,6 +524,10 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
         return;
     }
 
+    // Publish legacy head grouping only after all FD fallback checks have passed.
+    tiling.set_firstBatchTaskNum(firstBatchBases);
+    tiling.set_totalTaskNum(tiling.fdBaseTaskNum);
+    tiling.fusedCrossGroup = 0U;
     tiling.fdActiveCoreNum = activeCores;
     tiling.fdCombineTaskNum = combineCount;
     tiling.fdPartialTaskNum = partialStart;

@@ -88,19 +88,18 @@ FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t ti
 }
 
 FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, uint32_t qTile, uint32_t batch,
-                                  uint32_t cores, bool fixedLayout, bool quantized = false, bool allowCrossGroup = true,
-                                  bool tinyKv = false)
+                                  uint32_t cores, bool fixedLayout, bool legacyTiles = false,
+                                  bool allowCrossGroup = true, bool tinyKv = false)
 {
     const uint32_t group = heads / kvHeads;
     Shape s{};
-    s.fullBlocks = quantized ? CeilDiv(q, qTile) : q / qTile;
-    s.fullHeadTile = quantized ? LegacyHeadTile(q, group, qTile) : HeadTile(q, group, qTile, true);
+    // FP8 and FlashDecode use the same head tile for every Q block, including the tail.
+    s.fullBlocks = legacyTiles ? CeilDiv(q, qTile) : q / qTile;
+    s.fullHeadTile = legacyTiles ? LegacyHeadTile(q, group, qTile) : HeadTile(q, group, qTile, true);
     s.fullHeadTasks = HeadTasks(heads, group, s.fullHeadTile);
     s.fullTasks = s.fullBlocks * s.fullHeadTasks;
-    s.tailRows = quantized ? 0U : q % qTile;
-    s.tailHeadTile =
-        s.tailRows ? (quantized ? LegacyHeadTile(s.tailRows, group, qTile) : HeadTile(s.tailRows, group, qTile, true))
-                   : 1U;
+    s.tailRows = legacyTiles ? 0U : q % qTile;
+    s.tailHeadTile = s.tailRows ? HeadTile(s.tailRows, group, qTile, true) : 1U;
     // On 950, serial segment GEMMs can outweigh vector fusion for a long-Q
     // tail. Keep cross-group fusion for short Q; GQA tails still merge within
     // their KV group. Cross-group fusion merges *distinct* KV heads, so for
