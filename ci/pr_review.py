@@ -23,6 +23,7 @@ AUDIT_CONTEXT = "Trusted PR Security Audit"
 AUDIT_MARKER = "<!-- pr-review-agent:audit:v2 head="
 FINDING_MARKER = "<!-- pr-review-agent:finding:v1 -->"
 REVIEW_SECTION = "### Code Review"
+PENDING_LABEL = "🟠 待复核"
 INCOMPLETE_TITLE = f"{REVIEW_SECTION} · ⚠️ INCOMPLETE"
 RETRY_COMMAND = "/try-review-again"
 INLINE_LABEL = re.compile(
@@ -290,6 +291,7 @@ def discussion_history(comments, threads):
         return {value for marker in markers for value in marker.split()}
 
     fixed = marked_ids("fixed")
+    # Keep duplicates hidden on cards created by the old publisher.
     superseded = marked_ids("superseded")
     history = [item for item in threads if item["id"] not in superseded]
     for comment in comments:
@@ -380,9 +382,9 @@ def previous_inline_comments(snapshot, env=None):
                                 "id": comment["id"],
                                 "url": comment["url"],
                                 "review_url": (comment.get("pullRequestReview") or {}).get("url"),
+                                "collapsed": thread["isResolved"],
                                 "path": thread["path"],
                                 "line": thread["line"] or thread["originalLine"],
-                                "human_closed": label[1] == "REVIEW" and thread["isResolved"],
                                 "outdated": thread["isOutdated"] or not thread["line"],
                                 "category": label[1].lower(),
                                 "severity": label[2],
@@ -715,9 +717,7 @@ def check_followup(answer, current, opened):
             raise ValueError("unknown finding number")
         return items[number - 1]
 
-    # One finding can replace closed duplicates and still reuse one active discussion.
     matches = {}
-    active = set()
     for pair in answer["matches"]:
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError("invalid discussion match")
@@ -726,13 +726,11 @@ def check_followup(answer, current, opened):
         prior = entry(opened, old)
         if (
             prior["id"] in matches
-            or (new in active and not prior.get("human_closed"))
+            or new in matches.values()
             or item["category"] != prior["category"]
             or item.get("path") != prior.get("path")
         ):
             raise ValueError("conflicting discussion match")
-        if not prior.get("human_closed"):
-            active.add(new)
         matches[prior["id"]] = new
     fixed = {entry(opened, number)["id"] for number in answer["fixed"]}
     if len(fixed) != len(answer["fixed"]) or fixed.intersection(matches):
@@ -1084,6 +1082,12 @@ def findings(result):
         }
 
 
+def discussion_url(item):
+    # GitHub expands a collapsed thread only at the comment anchor.
+    # Open threads link above the code excerpt when the review is unambiguous.
+    return item["url"] if item.get("collapsed") else item.get("review_url", item["url"])
+
+
 def discussion_link(item, url):
     path = " ".join((item.get("path") or "").split()).replace("`", "")
     line = f":{item['line']}" if item.get("line") and not item.get("outdated") else ""
@@ -1100,9 +1104,8 @@ def discussion_rows(label, entries):
     return [f"{label} · {discussion_link(*entry)}" for entry in sorted(entries, key=order)]
 
 
-def matching_discussions(previous, item, index, matches):
-    confirmed = same_line = fallback = None
-    superseded = set()
+def matching_discussion(previous, item, index, matches):
+    same_line = fallback = None
     for old in previous:
         if (
             old["ai_resolved"]
@@ -1112,21 +1115,18 @@ def matching_discussions(previous, item, index, matches):
             continue
         assigned = matches.get(old["id"])
         if assigned is not None:
-            if assigned != index:
-                continue
-        elif old["body"].strip() != item["body"].strip() or (
+            if assigned == index:
+                return old
+            continue
+        if old["body"].strip() != item["body"].strip() or (
             "line" in old and old["line"] != item.get("line") and not old["outdated"]
         ):
             continue
-        if old.get("human_closed"):
-            superseded.add(old["id"])
-        elif assigned is not None:
-            confirmed = old
-        elif "line" in old and not old["outdated"]:
+        if "line" in old and not old["outdated"]:
             same_line = old
         else:
             fallback = old
-    return confirmed or same_line or fallback, superseded
+    return same_line or fallback
 
 
 def publish_findings(repo, number, head, result, comments, cached_checks):
@@ -1140,7 +1140,6 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
         "security": [],
         "copyright": [],
         "review": [],
-        "manual": [],
         "resolved": [],
         "fixed_ids": [],
         "incomplete": incomplete,
@@ -1151,8 +1150,7 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
             # Without thread state a retry could duplicate every open discussion.
             links["retained"] = retained_discussions(card, cached_checks)
             return links
-    previous, superseded = discussion_history(comments, threads or [])
-    links["superseded_ids"] = superseded
+    previous, links["superseded_ids"] = discussion_history(comments, threads or [])
     # Reserve explicit pairs before text fallback can claim an outdated thread.
     matches = dict(followup.get("matches", {}))
     active_urls = set()
@@ -1169,9 +1167,9 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
         if key in seen:
             continue
         seen.add(key)
-        match, replaced = matching_discussions(previous, item, index, matches)
+        match = matching_discussion(previous, item, index, matches)
         if match:
-            url = match.get("review_url", match["url"])
+            url = discussion_url(match)
             matches[match["id"]] = index
         else:
             url = post_inline(repo, number, head, item, body) if path and line else None
@@ -1179,8 +1177,6 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
                 location = f"`{path}` " if path else ""
                 fallback = f"{FINDING_MARKER}\n{label} {location}{item['body'].strip()}"
                 url = update_comment(repo, number, None, fallback)
-        # A closed review disappears from the card only after its replacement has a URL.
-        superseded.update(replaced)
         if url not in active_urls:
             location = item if line or not match else match
             links[category].append((location, url))
@@ -1188,19 +1184,16 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
 
     fixed = set() if incomplete else set(followup.get("fixed", []))
     for old in previous:
-        url = old.get("review_url", old["url"])
+        url = discussion_url(old)
         if (
-            old["id"] in superseded
-            or url in active_urls
-            or f"]({url})" in cached_checks
+            url in active_urls
             or f"]({old['url']})" in cached_checks
+            or (old.get("review_url") and f"]({old['review_url']})" in cached_checks)
         ):
             continue
         link = (old, url)
         category = old["category"]
-        if old.get("human_closed") and not old["ai_resolved"]:
-            links["manual"].append(link)
-        elif old["ai_resolved"] or old["id"] in fixed:
+        if old["ai_resolved"] or old["id"] in fixed:
             links["resolved"].append(link)
             links["fixed_ids"].append(old["id"])
         elif category != "review" and result[f"{category}_audit"]["recommendation"] in (
@@ -1220,7 +1213,7 @@ def render_checks(result=None, links=None, *, default="⚠️ INCOMPLETE"):
         decision = result[f"{name}_audit"]["recommendation"]
         if decision == "allow":
             return "✅ PASS"
-        label = "🟠 待处理" if decision == "deny" else "🟠 需人工审核"
+        label = PENDING_LABEL if decision == "deny" else "🟠 需人工审核"
         return "  \n".join(discussion_rows(label, links[name])) or label
 
     return (
@@ -1261,8 +1254,7 @@ def incomplete_review(repo):
 
 def render_review(links, repo):
     title = incomplete_review(repo) if links["incomplete"] else REVIEW_SECTION
-    lines = discussion_rows("🟠 待处理", links["review"])
-    lines.extend(discussion_rows("👤 人工确认解决", links["manual"]))
+    lines = discussion_rows(PENDING_LABEL, links["review"])
     lines.extend(discussion_rows("✅ AI 复核通过", links["resolved"]))
     if not lines and not links["incomplete"]:
         lines.append("✅ PASS")
@@ -1330,6 +1322,13 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
     title = f"### Security Audit · `{head[:8]}`"
     if approver:
         title += f" · ✅ Allowed by @{approver}"
+    # Retries and manual approvals may reuse rows from an older card.
+    details = re.sub(
+        r"^(?:🟠 待处理|(?:👤|-) 人工确认解决) · ",
+        f"{PENDING_LABEL} · ",
+        details,
+        flags=re.MULTILINE,
+    )
     body = f"{marker}\n{title}\n\n{details}".rstrip()
     check_current_pr(repo, number, head, base)
     url = update_comment(repo, number, card, body)
