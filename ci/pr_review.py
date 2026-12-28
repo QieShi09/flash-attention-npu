@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 
@@ -35,8 +36,29 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 PROMPT = Path(__file__).resolve().parent.parent / ".github" / "prompts" / "pr-review.prompt.md"
 
 
+class ReviewSkipped(ValueError):
+    """The live PR no longer needs this review."""
+
+
 def gh_json(*args, env=None):
     return json.loads(subprocess.check_output(["gh", "api", *args], text=True, env=env))
+
+
+def reviewable_pr(repo, number, env=None):
+    pr = gh_json(f"repos/{repo}/pulls/{number}", env=env)
+    if pr["state"] == "closed":
+        raise ReviewSkipped("PR is closed")
+    if pr["state"] != "open":
+        raise ValueError("unexpected PR state")
+    if pr.get("draft"):
+        raise ReviewSkipped("PR is a draft")
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    if head == base and SHA.fullmatch(head):
+        raise ReviewSkipped("PR head matches base")
+    validate_snapshot({"head_sha": head, "base_sha": base})
+    if pr.get("changed_files") == 0:
+        raise ReviewSkipped("PR has no changes")
+    return pr
 
 
 def audit_state(security, copyright):
@@ -123,7 +145,7 @@ def requested_pr(repo, event_name, event):
         raise ValueError(f"unsupported event: {event_name}")
     if request.get("number") is None or request.get("draft"):
         return None
-    pr = gh_json(f"repos/{repo}/pulls/{request['number']}")
+    pr = reviewable_pr(repo, request["number"])
     if event_name == "issue_comment" and not can_retry(repo, pr, event["comment"]):
         return None
     return pr
@@ -132,13 +154,16 @@ def requested_pr(repo, event_name, event):
 def prepare_main():
     repo = os.environ["GITHUB_REPOSITORY"]
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    pr = requested_pr(repo, os.environ["GITHUB_EVENT_NAME"], event)
+    try:
+        pr = requested_pr(repo, os.environ["GITHUB_EVENT_NAME"], event)
+    except ReviewSkipped as exc:
+        print(f"Skipping review: {exc}")
+        pr = None
     output = Path(os.environ["GITHUB_OUTPUT"])
     values = {"should_run": "false"}
     if pr is not None:
         number = pr["number"]
         head, base = pr["head"]["sha"], pr["base"]["sha"]
-        validate_snapshot({"head_sha": head, "base_sha": base})
         required = recorded_approval(repo, number, head, base) is None
         if required:
             post_audit_status(
@@ -194,27 +219,27 @@ def snapshot_from_github(number, env):
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("GITHUB_REPOSITORY must be OWNER/REPO")
-    data = json.loads(run(["gh", "api", f"repos/{repository}/pulls/{number}"], env=env))
-    if data.get("state") != "open":
-        raise ValueError("PR must be open")
-    snapshot = {
+    data = reviewable_pr(repository, number, env)
+    return {
         "repository": repository,
         "number": number,
         "head_sha": data["head"]["sha"],
         "base_sha": data["base"]["sha"],
         "base_ref": data["base"]["ref"],
     }
-    diff = run(
+
+
+def diff_from_github(snapshot, env):
+    return run(
         [
             "gh",
             "api",
             "-H",
             "Accept: application/vnd.github.v3.diff",
-            f"repos/{repository}/pulls/{number}",
+            f"repos/{snapshot['repository']}/pulls/{snapshot['number']}",
         ],
         env=env,
     )
-    return snapshot, diff
 
 
 def validate_snapshot(snapshot):
@@ -259,9 +284,14 @@ def review_card(comments):
 
 def discussion_history(comments, threads):
     card = (review_card(comments) or {}).get("body", "")
-    markers = re.findall(r"^<!-- pr-review-agent:fixed (.+) -->$", card, re.MULTILINE)
-    fixed = {number for marker in markers for number in marker.split()}
-    history = list(threads)
+
+    def marked_ids(state):
+        markers = re.findall(rf"^<!-- pr-review-agent:{state} (.+) -->$", card, re.MULTILINE)
+        return {value for marker in markers for value in marker.split()}
+
+    fixed = marked_ids("fixed")
+    superseded = marked_ids("superseded")
+    history = [item for item in threads if item["id"] not in superseded]
     for comment in comments:
         if not comment["body"].startswith(FINDING_MARKER):
             continue
@@ -280,17 +310,24 @@ def discussion_history(comments, threads):
                 "path": location[1] if location else None,
             }
         )
-    for item in history:
-        if not markers and any(
-            line.startswith("- AI 复核通过 · ") and line.endswith(f"]({item['url']})")
+    # Older cards recorded AI resolutions only in their visible discussion links.
+    if not fixed:
+        resolved = {
+            line.rstrip().rpartition("[查看讨论](")[2].removesuffix(")")
             for line in card.splitlines()
-        ):
-            fixed.add(item["id"])
-        item["ai_resolved"] = item["id"] in fixed and not item.get("resolved")
-    return history
+            if line.startswith(("- AI 复核通过 · ", "✅ AI 复核通过 · "))
+        }
+        fixed = {
+            item["id"]
+            for item in history
+            if item["url"] in resolved or item.get("review_url") in resolved
+        }
+    for item in history:
+        item["ai_resolved"] = item["id"] in fixed
+    return history, superseded
 
 
-def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
+def previous_inline_comments(snapshot, env=None):
     query = """
     query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
       repository(owner: $owner, name: $name) {
@@ -299,7 +336,9 @@ def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
             pageInfo { hasNextPage endCursor }
             nodes {
               isResolved isOutdated path line originalLine
-              comments(first: 1) { nodes { id url author { ... on Bot { login } } isMinimized body } }
+              comments(first: 1) {
+                nodes { id url pullRequestReview { url } author { ... on Bot { login } } isMinimized body }
+              }
             }
           }
         }
@@ -328,8 +367,6 @@ def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
         for page in pages:
             threads = page["data"]["repository"]["pullRequest"]["reviewThreads"]
             for thread in threads["nodes"]:
-                if thread["isResolved"] and not include_resolved:
-                    continue
                 for comment in thread["comments"]["nodes"]:
                     author = comment["author"] or {}
                     label = INLINE_LABEL.match(comment["body"])
@@ -342,9 +379,10 @@ def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
                             {
                                 "id": comment["id"],
                                 "url": comment["url"],
+                                "review_url": (comment.get("pullRequestReview") or {}).get("url"),
                                 "path": thread["path"],
                                 "line": thread["line"] or thread["originalLine"],
-                                "resolved": thread["isResolved"],
+                                "human_closed": label[1] == "REVIEW" and thread["isResolved"],
                                 "outdated": thread["isOutdated"] or not thread["line"],
                                 "category": label[1].lower(),
                                 "severity": label[2],
@@ -355,6 +393,11 @@ def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
         # History is optional. Its absence must never suppress the current review.
         print("[pr-review] prior threads unavailable; reviewing without history", file=sys.stderr)
         return None
+    # A shared review anchor cannot distinguish multiple threads in older batch reviews.
+    counts = Counter(item["review_url"] for item in previous)
+    for item in previous:
+        if not item["review_url"] or counts[item["review_url"]] > 1:
+            item.pop("review_url")
     return previous
 
 
@@ -527,14 +570,21 @@ def run_cursor(command, checkout, cursor_env, cursor_log_path, started, timeout)
             start_new_session=True,
         )
 
-        def kill_agent():
+        timed_out = threading.Event()
+
+        def kill_agent(expired=False):
             # A child can keep the stream open after the CLI exits.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                return
+            if expired:
+                timed_out.set()
 
-        timer = threading.Timer(timeout, kill_agent)
+        launched = time.monotonic()
+        last_output = None
+        last_event = None
+        timer = threading.Timer(timeout, kill_agent, kwargs={"expired": True})
         timer.start()
         try:
             output_parts = []
@@ -544,7 +594,9 @@ def run_cursor(command, checkout, cursor_env, cursor_log_path, started, timeout)
             next_progress_chars = 4000
             assert process.stdout is not None
             for line in process.stdout:
-                log_file.write(line)
+                last_output = time.monotonic()
+                last_event = "output"
+                log_file.write(line if line.endswith("\n") else line + "\n")
                 log_file.flush()
                 try:
                     event = json.loads(line)
@@ -560,6 +612,10 @@ def run_cursor(command, checkout, cursor_env, cursor_log_path, started, timeout)
                     continue
                 event_type = event.get("type")
                 subtype = event.get("subtype", "")
+                if event_type in ("system", "tool_call", "assistant", "result"):
+                    last_event = event_type
+                    if subtype in ("init", "started", "completed", "success", "error"):
+                        last_event += f"/{subtype}"
                 if event_type == "system" and subtype == "init":
                     progress(
                         f"Agent           initialized · model {event.get('model', 'unknown')}",
@@ -624,12 +680,27 @@ def run_cursor(command, checkout, cursor_env, cursor_log_path, started, timeout)
             return_code = process.wait()
         finally:
             timer.cancel()
+            timer.join()
             if process.poll() is None:
                 kill_agent()
                 process.wait()
             process.stdout.close()
-    if return_code != 0:
-        raise RuntimeError(f"Cursor exited {return_code}; see {cursor_log_path}")
+        if timed_out.is_set() or return_code != 0:
+            now = time.monotonic()
+            if timed_out.is_set():
+                reason = f"Cursor timed out after {timeout}s"
+            elif return_code < 0:
+                reason = (
+                    f"Cursor terminated by signal {-return_code} ({signal.strsignal(-return_code)})"
+                )
+            else:
+                reason = f"Cursor exited {return_code}"
+            activity = "no output received"
+            if last_output is not None:
+                activity = f"last event: {last_event}, idle {now - last_output:.1f}s"
+            message = f"{reason} (elapsed {now - launched:.1f}s, {activity})"
+            log_file.write(json.dumps({"type": "pr_review_error", "message": message}) + "\n")
+            raise RuntimeError(f"{message}; see {cursor_log_path}")
     if isinstance(final_result, str) and final_result.strip():
         return final_result
     return final_assistant or "".join(output_parts)
@@ -644,7 +715,9 @@ def check_followup(answer, current, opened):
             raise ValueError("unknown finding number")
         return items[number - 1]
 
+    # One finding can replace closed duplicates and still reuse one active discussion.
     matches = {}
+    active = set()
     for pair in answer["matches"]:
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError("invalid discussion match")
@@ -652,15 +725,17 @@ def check_followup(answer, current, opened):
         item = entry(current, new)
         prior = entry(opened, old)
         if (
-            str(new) in matches
-            or prior["id"] in matches.values()
+            prior["id"] in matches
+            or (new in active and not prior.get("human_closed"))
             or item["category"] != prior["category"]
             or item.get("path") != prior.get("path")
         ):
             raise ValueError("conflicting discussion match")
-        matches[str(new)] = prior["id"]
+        if not prior.get("human_closed"):
+            active.add(new)
+        matches[prior["id"]] = new
     fixed = {entry(opened, number)["id"] for number in answer["fixed"]}
-    if len(fixed) != len(answer["fixed"]) or fixed.intersection(matches.values()):
+    if len(fixed) != len(answer["fixed"]) or fixed.intersection(matches):
         raise ValueError("conflicting discussion resolutions")
     return {"matches": matches, "fixed": sorted(fixed)}
 
@@ -670,9 +745,10 @@ def recheck_discussions(snapshot, result, checkout, env, ask):
     threads = previous_inline_comments(snapshot, env)
     if threads is None:
         raise ValueError("could not load discussion history")
+    history, _ = discussion_history(comments, threads)
     opened = [
         item
-        for item in discussion_history(comments, threads)
+        for item in history
         if not item["ai_resolved"] and (result["audit_required"] or item["category"] == "review")
     ]
     if not opened:
@@ -687,13 +763,33 @@ def recheck_discussions(snapshot, result, checkout, env, ask):
 
     current = list(findings(result))
     print(
-        f"[pr-review] rechecking {len(opened)} open discussions against {len(current)} findings",
+        f"[pr-review] rechecking {len(opened)} prior discussions against {len(current)} findings",
         file=sys.stderr,
     )
     context = {"pr": snapshot, "current": numbered(current), "open": numbered(opened)}
     (checkout / ".review-snapshot.json").write_text(json.dumps(context, ensure_ascii=False))
     answer = parse_answer(ask())
     return check_followup(answer, current, opened)
+
+
+def prepare_review_workspace(checkout):
+    """Keep PR-supplied agent rules in the diff, outside the active configuration."""
+    rules = {".cursor", ".cursorrules", ".agents", ".claude", "AGENTS.md", "CLAUDE.md"}
+    for root, directories, files in os.walk(checkout):
+        if ".git" in directories:
+            directories.remove(".git")
+        reserved = rules
+        if Path(root) == checkout:
+            reserved = rules | {".review.diff", ".review-snapshot.json"}
+        for name in reserved.intersection(directories + files):
+            path = Path(root) / name
+            if name in directories:
+                directories.remove(name)
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+    (checkout / ".cursor").mkdir()
 
 
 def review_main():
@@ -727,19 +823,25 @@ def review_main():
     audit_required = args.audit_required == "true"
     if args.pr is not None:
         progress(f"Fetching PR #{args.pr} metadata and diff from GitHub API", started)
-        snapshot, diff = snapshot_from_github(args.pr, safe_env)
+        snapshot = snapshot_from_github(args.pr, safe_env)
         source_repo = f"https://github.com/{snapshot['repository']}.git"
     else:
         snapshot = json.loads(args.snapshot.read_text())
         source_repo = args.source_repo
-        diff = None
-    validate_snapshot(snapshot)
+        validate_snapshot(snapshot)
     for name, expected in (
         ("head_sha", args.expected_head_sha),
         ("base_sha", args.expected_base_sha),
     ):
-        if expected is not None and (not SHA.fullmatch(expected) or snapshot[name] != expected):
+        if expected is None:
+            continue
+        if not SHA.fullmatch(expected):
+            raise ValueError(f"invalid expected {name}")
+        if snapshot[name] != expected:
+            if args.pr is not None:
+                raise ReviewSkipped(f"PR {name} changed before review")
             raise ValueError(f"PR {name} changed after the workflow snapshot was fixed")
+    diff = diff_from_github(snapshot, safe_env) if args.pr is not None else None
     progress(
         f"Snapshot fixed   head {snapshot['head_sha'][:12]} · base {snapshot['base_sha'][:12]} · audit {audit_required}",
         started,
@@ -759,7 +861,9 @@ def review_main():
                 run(["git", "rev-parse", "FETCH_HEAD"], cwd=checkout, env=safe_env).strip()
                 != snapshot["head_sha"]
             ):
-                raise ValueError("PR head changed during fetch")
+                if snapshot_from_github(args.pr, safe_env) != snapshot:
+                    raise ReviewSkipped("PR changed during fetch")
+                raise ValueError("fetched PR head does not match the workflow snapshot")
         for sha in (snapshot["base_sha"], snapshot["head_sha"]):
             progress(f"Git             checking commit {sha[:12]}", started)
             run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=checkout, env=safe_env)
@@ -784,16 +888,11 @@ def review_main():
             )
         if not diff.strip() or not diff.startswith("diff --git "):
             raise ValueError("empty or invalid diff")
+        prepare_review_workspace(checkout)
         context = {"pr": snapshot, "audit_required": audit_required}
         (checkout / ".review-snapshot.json").write_text(json.dumps(context, indent=2))
         (checkout / ".review.diff").write_text(diff)
-        # PR-controlled Cursor config must not relax the trusted review tool policy.
         project_cursor_config = checkout / ".cursor"
-        if project_cursor_config.is_symlink() or project_cursor_config.is_file():
-            project_cursor_config.unlink()
-        elif project_cursor_config.exists():
-            shutil.rmtree(project_cursor_config)
-        project_cursor_config.mkdir()
         installed_skills = []
         if args.skills_dir:
             if not args.skills_dir.is_dir():
@@ -908,9 +1007,8 @@ def review_main():
         progress("Skills          used: " + (used_text if used_text else "none reported"), started)
         if args.pr is not None:
             progress("GitHub          rechecking PR snapshot for updates", started)
-            current, _ = snapshot_from_github(args.pr, safe_env)
-            if current != snapshot:
-                raise ValueError("PR snapshot changed during review; result is stale")
+            if snapshot_from_github(args.pr, safe_env) != snapshot:
+                raise ReviewSkipped("PR changed during review")
         (args.output_dir / "review_result.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2) + "\n"
         )
@@ -924,9 +1022,9 @@ def review_main():
 
 
 def check_current_pr(repo, number, head, base):
-    current = gh_json(f"repos/{repo}/pulls/{number}")
+    current = reviewable_pr(repo, number)
     if current["head"]["sha"] != head or current["base"]["sha"] != base:
-        raise ValueError("PR changed before review publication")
+        raise ReviewSkipped("PR changed before review publication")
 
 
 def update_comment(repo, number, existing, body):
@@ -959,7 +1057,13 @@ def post_inline(repo, number, head, item, body):
         print("[pr-review] inline comment rejected, using the PR discussion", file=sys.stderr)
         return None
     response.check_returncode()
-    return json.loads(response.stdout)["html_url"]
+    comment = json.loads(response.stdout)
+    url = comment["html_url"]
+    # The review starts above the code excerpt. The comment anchor scrolls past it.
+    review_id = comment.get("pull_request_review_id")
+    if type(review_id) is int and review_id > 0:
+        return f"{url.partition('#')[0]}#pullrequestreview-{review_id}"
+    return url
 
 
 def findings(result):
@@ -980,37 +1084,54 @@ def findings(result):
         }
 
 
-def discussion_link(item, url, *, inline=True):
+def discussion_link(item, url):
     path = " ".join((item.get("path") or "").split()).replace("`", "")
-    line = f":{item['line']}" if inline and item.get("line") and not item.get("outdated") else ""
+    line = f":{item['line']}" if item.get("line") and not item.get("outdated") else ""
     location = f"`{path}{line}` " if path else ""
     return f"{location}[查看讨论]({url})"
 
 
-def matching_discussion(previous, item, match_id):
+def discussion_rows(label, entries):
+    def order(entry):
+        item, url = entry
+        path = item.get("path")
+        return not path, path or "", item.get("line") or 0, url
+
+    return [f"{label} · {discussion_link(*entry)}" for entry in sorted(entries, key=order)]
+
+
+def matching_discussions(previous, item, index, matches):
+    confirmed = same_line = fallback = None
+    superseded = set()
     for old in previous:
         if (
-            old.get("resolved")
-            or old["ai_resolved"]
+            old["ai_resolved"]
             or old["category"] != item["category"]
             or old.get("path") != item.get("path")
         ):
             continue
-        if match_id:
-            if old["id"] == match_id:
-                return old
-        elif old["body"].strip() == item["body"].strip() and (
-            "line" not in old or old["line"] == item.get("line") or old["outdated"]
+        assigned = matches.get(old["id"])
+        if assigned is not None:
+            if assigned != index:
+                continue
+        elif old["body"].strip() != item["body"].strip() or (
+            "line" in old and old["line"] != item.get("line") and not old["outdated"]
         ):
-            return old
-    return None
+            continue
+        if old.get("human_closed"):
+            superseded.add(old["id"])
+        elif assigned is not None:
+            confirmed = old
+        elif "line" in old and not old["outdated"]:
+            same_line = old
+        else:
+            fallback = old
+    return confirmed or same_line or fallback, superseded
 
 
 def publish_findings(repo, number, head, result, comments, cached_checks):
     # Re-read GitHub after the model run. Only GitHub supplies discussion URLs.
-    threads = previous_inline_comments(
-        {"repository": repo, "number": number}, include_resolved=True
-    )
+    threads = previous_inline_comments({"repository": repo, "number": number})
     followup = result.get("followup", {})
     incomplete = (
         threads is None or result["review"].get("incomplete") or followup.get("incomplete", False)
@@ -1019,6 +1140,7 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
         "security": [],
         "copyright": [],
         "review": [],
+        "manual": [],
         "resolved": [],
         "fixed_ids": [],
         "incomplete": incomplete,
@@ -1029,7 +1151,10 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
             # Without thread state a retry could duplicate every open discussion.
             links["retained"] = retained_discussions(card, cached_checks)
             return links
-    previous = discussion_history(comments, threads or [])
+    previous, superseded = discussion_history(comments, threads or [])
+    links["superseded_ids"] = superseded
+    # Reserve explicit pairs before text fallback can claim an outdated thread.
+    matches = dict(followup.get("matches", {}))
     active_urls = set()
     seen = set()
     for index, item in enumerate(findings(result), 1):
@@ -1044,44 +1169,63 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
         if key in seen:
             continue
         seen.add(key)
-        match_id = followup.get("matches", {}).get(str(index))
-        match = matching_discussion(previous, item, match_id)
+        match, replaced = matching_discussions(previous, item, index, matches)
         if match:
-            url, inline = match["url"], "line" in match
+            url = match.get("review_url", match["url"])
+            matches[match["id"]] = index
         else:
             url = post_inline(repo, number, head, item, body) if path and line else None
-            inline = bool(url)
             if not url:
                 location = f"`{path}` " if path else ""
                 fallback = f"{FINDING_MARKER}\n{label} {location}{item['body'].strip()}"
                 url = update_comment(repo, number, None, fallback)
+        # A closed review disappears from the card only after its replacement has a URL.
+        superseded.update(replaced)
         if url not in active_urls:
-            links[category].append(discussion_link(item, url, inline=inline))
+            location = item if line or not match else match
+            links[category].append((location, url))
             active_urls.add(url)
 
     fixed = set() if incomplete else set(followup.get("fixed", []))
     for old in previous:
-        if old["url"] in active_urls or f"]({old['url']})" in cached_checks:
+        url = old.get("review_url", old["url"])
+        if (
+            old["id"] in superseded
+            or url in active_urls
+            or f"]({url})" in cached_checks
+            or f"]({old['url']})" in cached_checks
+        ):
             continue
-        link = discussion_link(old, old["url"])
-        if old.get("resolved"):
-            links["resolved"].append(f"人工确认解决 · {link}")
+        link = (old, url)
+        category = old["category"]
+        if old.get("human_closed") and not old["ai_resolved"]:
+            links["manual"].append(link)
         elif old["ai_resolved"] or old["id"] in fixed:
-            links["resolved"].append(f"AI 复核通过 · {link}")
+            links["resolved"].append(link)
             links["fixed_ids"].append(old["id"])
+        elif category != "review" and result[f"{category}_audit"]["recommendation"] in (
+            "deny",
+            "manual",
+        ):
+            links[category].append(link)
         else:
             links["review"].append(link)
     return links
 
 
-def render_checks(result, links):
-    labels = {"allow": "✅ PASS", "deny": "❌ FAILED", "manual": "⚠️ MANUAL"}
-    lines = []
-    for name in ("security", "copyright"):
+def render_checks(result=None, links=None, *, default="⚠️ INCOMPLETE"):
+    def check(name):
+        if result is None:
+            return default
         decision = result[f"{name}_audit"]["recommendation"]
-        lines.append(f"- {name.title()} Check {labels[decision]}")
-        lines.extend(f"  - {link}" for link in links[name])
-    return "\n".join(lines)
+        if decision == "allow":
+            return "✅ PASS"
+        label = "🟠 待处理" if decision == "deny" else "🟠 需人工审核"
+        return "  \n".join(discussion_rows(label, links[name])) or label
+
+    return (
+        f"**Security Check**\n\n{check('security')}\n\n**Copyright Check**\n\n{check('copyright')}"
+    )
 
 
 def retained_discussions(card, cached_checks=""):
@@ -1089,18 +1233,23 @@ def retained_discussions(card, cached_checks=""):
         return ""
     displayed = set()
     lines = []
+    markers = []
     for line in card["body"].splitlines():
+        line = line.rstrip()
         link = re.search(r"\[查看讨论\]\(([^)]+)\)$", line)
         if link and link[1] not in displayed and link[0] not in cached_checks:
             lines.append(line.strip())
             displayed.add(link[1])
-        elif line.startswith("<!-- pr-review-agent:fixed "):
-            lines.append(line)
-    if not lines:
-        return ""
-    return (
-        "\n\n<details>\n<summary>上次审查的讨论</summary>\n\n" + "\n".join(lines) + "\n\n</details>"
-    )
+        elif line.startswith(("<!-- pr-review-agent:fixed ", "<!-- pr-review-agent:superseded ")):
+            markers.append(line)
+    details = ""
+    if lines:
+        details = (
+            "\n\n<details>\n<summary>上次审查的讨论</summary>\n\n"
+            + "  \n".join(lines)
+            + "\n\n</details>"
+        )
+    return details + "".join(f"\n{marker}" for marker in markers)
 
 
 def incomplete_review(repo):
@@ -1111,22 +1260,22 @@ def incomplete_review(repo):
 
 
 def render_review(links, repo):
-    title = REVIEW_SECTION
-    if links["incomplete"]:
-        title = incomplete_review(repo)
-    elif not links["review"]:
-        title += " · ✅ PASS"
-    lines = [title]
-    lines.extend(f"- 🟠 待处理 · {link}" for link in links["review"])
-    if links["resolved"]:
-        lines.extend(
-            ["", "<details>", f"<summary>✅ Resolved（{len(links['resolved'])}）</summary>", ""]
-        )
-        lines.extend(f"- {link}" for link in links["resolved"])
-        lines.extend(["", "</details>"])
-    if links["fixed_ids"]:
-        lines.append(f"<!-- pr-review-agent:fixed {' '.join(sorted(links['fixed_ids']))} -->")
-    return "\n".join(lines) + links.get("retained", "")
+    title = incomplete_review(repo) if links["incomplete"] else REVIEW_SECTION
+    lines = discussion_rows("🟠 待处理", links["review"])
+    lines.extend(discussion_rows("👤 人工确认解决", links["manual"]))
+    lines.extend(discussion_rows("✅ AI 复核通过", links["resolved"]))
+    if not lines and not links["incomplete"]:
+        lines.append("✅ PASS")
+    body = title + ("\n\n" + "  \n".join(lines) if lines else "")
+    for state in ("fixed", "superseded"):
+        ids = links.get(f"{state}_ids")
+        if ids:
+            body += f"\n<!-- pr-review-agent:{state} {' '.join(sorted(ids))} -->"
+    return body + links.get("retained", "")
+
+
+def card_sections(checks, review):
+    return f"{checks}\n\n---\n\n{review}" if checks else review
 
 
 def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, audit_required=True):
@@ -1146,9 +1295,9 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
         if not approval:
             raise ValueError("missing prior audit approval for this snapshot")
         approver = approval["approved_by"]
-        checks = details.partition(REVIEW_SECTION)[0].rstrip()
+        checks = details.partition(REVIEW_SECTION)[0].rstrip().removesuffix("\n\n---")
         if not checks and not approver:
-            checks = "- Security Check ✅ PASS\n- Copyright Check ✅ PASS"
+            checks = render_checks(default="✅ PASS")
     if allowed_by:
         status = "success", f"manually allowed by @{allowed_by}"
         if not details and card:
@@ -1158,8 +1307,8 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
     elif result is None:
         if audit_required:
             status = "error", "security=manual copyright=manual"
-            checks = "- Security Check ⚠️ INCOMPLETE\n- Copyright Check ⚠️ INCOMPLETE"
-        details = f"{checks}\n\n{incomplete_review(repo)}".lstrip()
+            checks = render_checks()
+        details = card_sections(checks, incomplete_review(repo))
         details += retained_discussions(card, checks)
     else:
         links = publish_findings(repo, number, head, result, comments, checks)
@@ -1168,7 +1317,7 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
             copy = result["copyright_audit"]["recommendation"]
             status = audit_state(sec, copy), f"security={sec} copyright={copy}"
             checks = render_checks(result, links)
-        details = f"{checks}\n\n{render_review(links, repo)}".lstrip()
+        details = card_sections(checks, render_review(links, repo))
 
     if status and not allowed_by:
         # An automated run may have started before a maintainer issued /allow.
@@ -1249,16 +1398,23 @@ def main():
         raise SystemExit("usage: pr_review.py {prepare|review|publish|gate} [args...]")
     command = sys.argv[1]
     sys.argv = [sys.argv[0], *sys.argv[2:]]
-    if command == "prepare":
-        prepare_main()
-    elif command == "review":
-        review_main()
-    elif command == "publish":
-        publish_main()
-    elif command == "gate":
-        gate_main()
-    else:
+    commands = {
+        "prepare": prepare_main,
+        "review": review_main,
+        "publish": publish_main,
+        "gate": gate_main,
+    }
+    if command not in commands:
         raise SystemExit(f"unknown command: {command}")
+    try:
+        commands[command]()
+    except ReviewSkipped as exc:
+        if command not in {"review", "publish"}:
+            raise
+        print(f"Skipping {command}: {exc}", file=sys.stderr)
+        if command == "review" and os.environ.get("GITHUB_OUTPUT"):
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+                stream.write("skipped=true\n")
 
 
 if __name__ == "__main__":

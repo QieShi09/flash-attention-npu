@@ -94,7 +94,9 @@ jobs:
 
       - name: Publish review for the fixed SHA
         id: publish
-        if: ${{ !cancelled() && steps.prepare.outputs.should_run == 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.prepare.outputs.should_run == 'true' &&
+          steps.review.outputs.skipped != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
