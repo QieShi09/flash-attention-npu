@@ -259,9 +259,14 @@ def review_card(comments):
 
 def discussion_history(comments, threads):
     card = (review_card(comments) or {}).get("body", "")
-    markers = re.findall(r"^<!-- pr-review-agent:fixed (.+) -->$", card, re.MULTILINE)
-    fixed = {number for marker in markers for number in marker.split()}
-    history = list(threads)
+
+    def marked_ids(state):
+        markers = re.findall(rf"^<!-- pr-review-agent:{state} (.+) -->$", card, re.MULTILINE)
+        return {value for marker in markers for value in marker.split()}
+
+    fixed = marked_ids("fixed")
+    superseded = marked_ids("superseded")
+    history = [item for item in threads if item["id"] not in superseded]
     for comment in comments:
         if not comment["body"].startswith(FINDING_MARKER):
             continue
@@ -280,17 +285,20 @@ def discussion_history(comments, threads):
                 "path": location[1] if location else None,
             }
         )
-    for item in history:
-        if not markers and any(
-            line.startswith("- AI 复核通过 · ") and line.endswith(f"]({item['url']})")
+    # Older cards recorded AI resolutions only in their visible discussion links.
+    if not fixed:
+        resolved = {
+            line.rstrip().rpartition("[查看讨论](")[2].removesuffix(")")
             for line in card.splitlines()
-        ):
-            fixed.add(item["id"])
-        item["ai_resolved"] = item["id"] in fixed and not item.get("resolved")
-    return history
+            if line.startswith(("- AI 复核通过 · ", "✅ AI 复核通过 · "))
+        }
+        fixed = {item["id"] for item in history if item["url"] in resolved}
+    for item in history:
+        item["ai_resolved"] = item["id"] in fixed
+    return history, superseded
 
 
-def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
+def previous_inline_comments(snapshot, env=None):
     query = """
     query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
       repository(owner: $owner, name: $name) {
@@ -328,8 +336,6 @@ def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
         for page in pages:
             threads = page["data"]["repository"]["pullRequest"]["reviewThreads"]
             for thread in threads["nodes"]:
-                if thread["isResolved"] and not include_resolved:
-                    continue
                 for comment in thread["comments"]["nodes"]:
                     author = comment["author"] or {}
                     label = INLINE_LABEL.match(comment["body"])
@@ -344,7 +350,7 @@ def previous_inline_comments(snapshot, env=None, *, include_resolved=False):
                                 "url": comment["url"],
                                 "path": thread["path"],
                                 "line": thread["line"] or thread["originalLine"],
-                                "resolved": thread["isResolved"],
+                                "human_closed": label[1] == "REVIEW" and thread["isResolved"],
                                 "outdated": thread["isOutdated"] or not thread["line"],
                                 "category": label[1].lower(),
                                 "severity": label[2],
@@ -644,7 +650,9 @@ def check_followup(answer, current, opened):
             raise ValueError("unknown finding number")
         return items[number - 1]
 
+    # One finding can replace closed duplicates and still reuse one active discussion.
     matches = {}
+    active = set()
     for pair in answer["matches"]:
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError("invalid discussion match")
@@ -652,15 +660,17 @@ def check_followup(answer, current, opened):
         item = entry(current, new)
         prior = entry(opened, old)
         if (
-            str(new) in matches
-            or prior["id"] in matches.values()
+            prior["id"] in matches
+            or (new in active and not prior.get("human_closed"))
             or item["category"] != prior["category"]
             or item.get("path") != prior.get("path")
         ):
             raise ValueError("conflicting discussion match")
-        matches[str(new)] = prior["id"]
+        if not prior.get("human_closed"):
+            active.add(new)
+        matches[prior["id"]] = new
     fixed = {entry(opened, number)["id"] for number in answer["fixed"]}
-    if len(fixed) != len(answer["fixed"]) or fixed.intersection(matches.values()):
+    if len(fixed) != len(answer["fixed"]) or fixed.intersection(matches):
         raise ValueError("conflicting discussion resolutions")
     return {"matches": matches, "fixed": sorted(fixed)}
 
@@ -670,9 +680,10 @@ def recheck_discussions(snapshot, result, checkout, env, ask):
     threads = previous_inline_comments(snapshot, env)
     if threads is None:
         raise ValueError("could not load discussion history")
+    history, _ = discussion_history(comments, threads)
     opened = [
         item
-        for item in discussion_history(comments, threads)
+        for item in history
         if not item["ai_resolved"] and (result["audit_required"] or item["category"] == "review")
     ]
     if not opened:
@@ -687,13 +698,33 @@ def recheck_discussions(snapshot, result, checkout, env, ask):
 
     current = list(findings(result))
     print(
-        f"[pr-review] rechecking {len(opened)} open discussions against {len(current)} findings",
+        f"[pr-review] rechecking {len(opened)} prior discussions against {len(current)} findings",
         file=sys.stderr,
     )
     context = {"pr": snapshot, "current": numbered(current), "open": numbered(opened)}
     (checkout / ".review-snapshot.json").write_text(json.dumps(context, ensure_ascii=False))
     answer = parse_answer(ask())
     return check_followup(answer, current, opened)
+
+
+def prepare_review_workspace(checkout):
+    """Keep PR-supplied agent rules in the diff, outside the active configuration."""
+    rules = {".cursor", ".cursorrules", ".agents", ".claude", "AGENTS.md", "CLAUDE.md"}
+    for root, directories, files in os.walk(checkout):
+        if ".git" in directories:
+            directories.remove(".git")
+        reserved = rules
+        if Path(root) == checkout:
+            reserved = rules | {".review.diff", ".review-snapshot.json"}
+        for name in reserved.intersection(directories + files):
+            path = Path(root) / name
+            if name in directories:
+                directories.remove(name)
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+    (checkout / ".cursor").mkdir()
 
 
 def review_main():
@@ -784,16 +815,11 @@ def review_main():
             )
         if not diff.strip() or not diff.startswith("diff --git "):
             raise ValueError("empty or invalid diff")
+        prepare_review_workspace(checkout)
         context = {"pr": snapshot, "audit_required": audit_required}
         (checkout / ".review-snapshot.json").write_text(json.dumps(context, indent=2))
         (checkout / ".review.diff").write_text(diff)
-        # PR-controlled Cursor config must not relax the trusted review tool policy.
         project_cursor_config = checkout / ".cursor"
-        if project_cursor_config.is_symlink() or project_cursor_config.is_file():
-            project_cursor_config.unlink()
-        elif project_cursor_config.exists():
-            shutil.rmtree(project_cursor_config)
-        project_cursor_config.mkdir()
         installed_skills = []
         if args.skills_dir:
             if not args.skills_dir.is_dir():
@@ -980,37 +1006,54 @@ def findings(result):
         }
 
 
-def discussion_link(item, url, *, inline=True):
+def discussion_link(item, url):
     path = " ".join((item.get("path") or "").split()).replace("`", "")
-    line = f":{item['line']}" if inline and item.get("line") and not item.get("outdated") else ""
+    line = f":{item['line']}" if item.get("line") and not item.get("outdated") else ""
     location = f"`{path}{line}` " if path else ""
     return f"{location}[查看讨论]({url})"
 
 
-def matching_discussion(previous, item, match_id):
+def discussion_rows(label, entries):
+    def order(entry):
+        item, url = entry
+        path = item.get("path")
+        return not path, path or "", item.get("line") or 0, url
+
+    return [f"{label} · {discussion_link(*entry)}" for entry in sorted(entries, key=order)]
+
+
+def matching_discussions(previous, item, index, matches):
+    confirmed = same_line = fallback = None
+    superseded = set()
     for old in previous:
         if (
-            old.get("resolved")
-            or old["ai_resolved"]
+            old["ai_resolved"]
             or old["category"] != item["category"]
             or old.get("path") != item.get("path")
         ):
             continue
-        if match_id:
-            if old["id"] == match_id:
-                return old
-        elif old["body"].strip() == item["body"].strip() and (
-            "line" not in old or old["line"] == item.get("line") or old["outdated"]
+        assigned = matches.get(old["id"])
+        if assigned is not None:
+            if assigned != index:
+                continue
+        elif old["body"].strip() != item["body"].strip() or (
+            "line" in old and old["line"] != item.get("line") and not old["outdated"]
         ):
-            return old
-    return None
+            continue
+        if old.get("human_closed"):
+            superseded.add(old["id"])
+        elif assigned is not None:
+            confirmed = old
+        elif "line" in old and not old["outdated"]:
+            same_line = old
+        else:
+            fallback = old
+    return confirmed or same_line or fallback, superseded
 
 
 def publish_findings(repo, number, head, result, comments, cached_checks):
     # Re-read GitHub after the model run. Only GitHub supplies discussion URLs.
-    threads = previous_inline_comments(
-        {"repository": repo, "number": number}, include_resolved=True
-    )
+    threads = previous_inline_comments({"repository": repo, "number": number})
     followup = result.get("followup", {})
     incomplete = (
         threads is None or result["review"].get("incomplete") or followup.get("incomplete", False)
@@ -1019,6 +1062,7 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
         "security": [],
         "copyright": [],
         "review": [],
+        "manual": [],
         "resolved": [],
         "fixed_ids": [],
         "incomplete": incomplete,
@@ -1029,7 +1073,10 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
             # Without thread state a retry could duplicate every open discussion.
             links["retained"] = retained_discussions(card, cached_checks)
             return links
-    previous = discussion_history(comments, threads or [])
+    previous, superseded = discussion_history(comments, threads or [])
+    links["superseded_ids"] = superseded
+    # Reserve explicit pairs before text fallback can claim an outdated thread.
+    matches = dict(followup.get("matches", {}))
     active_urls = set()
     seen = set()
     for index, item in enumerate(findings(result), 1):
@@ -1044,44 +1091,61 @@ def publish_findings(repo, number, head, result, comments, cached_checks):
         if key in seen:
             continue
         seen.add(key)
-        match_id = followup.get("matches", {}).get(str(index))
-        match = matching_discussion(previous, item, match_id)
+        match, replaced = matching_discussions(previous, item, index, matches)
         if match:
-            url, inline = match["url"], "line" in match
+            url = match["url"]
+            matches[match["id"]] = index
         else:
             url = post_inline(repo, number, head, item, body) if path and line else None
-            inline = bool(url)
             if not url:
                 location = f"`{path}` " if path else ""
                 fallback = f"{FINDING_MARKER}\n{label} {location}{item['body'].strip()}"
                 url = update_comment(repo, number, None, fallback)
+        # A closed review disappears from the card only after its replacement has a URL.
+        superseded.update(replaced)
         if url not in active_urls:
-            links[category].append(discussion_link(item, url, inline=inline))
+            location = item if line or not match else match
+            links[category].append((location, url))
             active_urls.add(url)
 
     fixed = set() if incomplete else set(followup.get("fixed", []))
     for old in previous:
-        if old["url"] in active_urls or f"]({old['url']})" in cached_checks:
+        if (
+            old["id"] in superseded
+            or old["url"] in active_urls
+            or f"]({old['url']})" in cached_checks
+        ):
             continue
-        link = discussion_link(old, old["url"])
-        if old.get("resolved"):
-            links["resolved"].append(f"人工确认解决 · {link}")
+        link = (old, old["url"])
+        category = old["category"]
+        if old.get("human_closed") and not old["ai_resolved"]:
+            links["manual"].append(link)
         elif old["ai_resolved"] or old["id"] in fixed:
-            links["resolved"].append(f"AI 复核通过 · {link}")
+            links["resolved"].append(link)
             links["fixed_ids"].append(old["id"])
+        elif category != "review" and result[f"{category}_audit"]["recommendation"] in (
+            "deny",
+            "manual",
+        ):
+            links[category].append(link)
         else:
             links["review"].append(link)
     return links
 
 
-def render_checks(result, links):
-    labels = {"allow": "✅ PASS", "deny": "❌ FAILED", "manual": "⚠️ MANUAL"}
-    lines = []
-    for name in ("security", "copyright"):
+def render_checks(result=None, links=None, *, default="⚠️ INCOMPLETE"):
+    def check(name):
+        if result is None:
+            return default
         decision = result[f"{name}_audit"]["recommendation"]
-        lines.append(f"- {name.title()} Check {labels[decision]}")
-        lines.extend(f"  - {link}" for link in links[name])
-    return "\n".join(lines)
+        if decision == "allow":
+            return "✅ PASS"
+        label = "🟠 待处理" if decision == "deny" else "🟠 需人工审核"
+        return "  \n".join(discussion_rows(label, links[name])) or label
+
+    return (
+        f"**Security Check**\n\n{check('security')}\n\n**Copyright Check**\n\n{check('copyright')}"
+    )
 
 
 def retained_discussions(card, cached_checks=""):
@@ -1089,18 +1153,23 @@ def retained_discussions(card, cached_checks=""):
         return ""
     displayed = set()
     lines = []
+    markers = []
     for line in card["body"].splitlines():
+        line = line.rstrip()
         link = re.search(r"\[查看讨论\]\(([^)]+)\)$", line)
         if link and link[1] not in displayed and link[0] not in cached_checks:
             lines.append(line.strip())
             displayed.add(link[1])
-        elif line.startswith("<!-- pr-review-agent:fixed "):
-            lines.append(line)
-    if not lines:
-        return ""
-    return (
-        "\n\n<details>\n<summary>上次审查的讨论</summary>\n\n" + "\n".join(lines) + "\n\n</details>"
-    )
+        elif line.startswith(("<!-- pr-review-agent:fixed ", "<!-- pr-review-agent:superseded ")):
+            markers.append(line)
+    details = ""
+    if lines:
+        details = (
+            "\n\n<details>\n<summary>上次审查的讨论</summary>\n\n"
+            + "  \n".join(lines)
+            + "\n\n</details>"
+        )
+    return details + "".join(f"\n{marker}" for marker in markers)
 
 
 def incomplete_review(repo):
@@ -1111,22 +1180,22 @@ def incomplete_review(repo):
 
 
 def render_review(links, repo):
-    title = REVIEW_SECTION
-    if links["incomplete"]:
-        title = incomplete_review(repo)
-    elif not links["review"]:
-        title += " · ✅ PASS"
-    lines = [title]
-    lines.extend(f"- 🟠 待处理 · {link}" for link in links["review"])
-    if links["resolved"]:
-        lines.extend(
-            ["", "<details>", f"<summary>✅ Resolved（{len(links['resolved'])}）</summary>", ""]
-        )
-        lines.extend(f"- {link}" for link in links["resolved"])
-        lines.extend(["", "</details>"])
-    if links["fixed_ids"]:
-        lines.append(f"<!-- pr-review-agent:fixed {' '.join(sorted(links['fixed_ids']))} -->")
-    return "\n".join(lines) + links.get("retained", "")
+    title = incomplete_review(repo) if links["incomplete"] else REVIEW_SECTION
+    lines = discussion_rows("🟠 待处理", links["review"])
+    lines.extend(discussion_rows("👤 人工确认解决", links["manual"]))
+    lines.extend(discussion_rows("✅ AI 复核通过", links["resolved"]))
+    if not lines and not links["incomplete"]:
+        lines.append("✅ PASS")
+    body = title + ("\n\n" + "  \n".join(lines) if lines else "")
+    for state in ("fixed", "superseded"):
+        ids = links.get(f"{state}_ids")
+        if ids:
+            body += f"\n<!-- pr-review-agent:{state} {' '.join(sorted(ids))} -->"
+    return body + links.get("retained", "")
+
+
+def card_sections(checks, review):
+    return f"{checks}\n\n---\n\n{review}" if checks else review
 
 
 def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, audit_required=True):
@@ -1146,9 +1215,9 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
         if not approval:
             raise ValueError("missing prior audit approval for this snapshot")
         approver = approval["approved_by"]
-        checks = details.partition(REVIEW_SECTION)[0].rstrip()
+        checks = details.partition(REVIEW_SECTION)[0].rstrip().removesuffix("\n\n---")
         if not checks and not approver:
-            checks = "- Security Check ✅ PASS\n- Copyright Check ✅ PASS"
+            checks = render_checks(default="✅ PASS")
     if allowed_by:
         status = "success", f"manually allowed by @{allowed_by}"
         if not details and card:
@@ -1158,8 +1227,8 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
     elif result is None:
         if audit_required:
             status = "error", "security=manual copyright=manual"
-            checks = "- Security Check ⚠️ INCOMPLETE\n- Copyright Check ⚠️ INCOMPLETE"
-        details = f"{checks}\n\n{incomplete_review(repo)}".lstrip()
+            checks = render_checks()
+        details = card_sections(checks, incomplete_review(repo))
         details += retained_discussions(card, checks)
     else:
         links = publish_findings(repo, number, head, result, comments, checks)
@@ -1168,7 +1237,7 @@ def publish_audit(repo, number, head, base, result=None, *, allowed_by=None, aud
             copy = result["copyright_audit"]["recommendation"]
             status = audit_state(sec, copy), f"security={sec} copyright={copy}"
             checks = render_checks(result, links)
-        details = f"{checks}\n\n{render_review(links, repo)}".lstrip()
+        details = card_sections(checks, render_review(links, repo))
 
     if status and not allowed_by:
         # An automated run may have started before a maintainer issued /allow.
