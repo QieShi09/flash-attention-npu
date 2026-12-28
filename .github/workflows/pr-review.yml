@@ -5,19 +5,24 @@ name: Trusted PR Review
 on:
   pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
   statuses: write
   pull-requests: write
 
-concurrency:
-  group: pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     name: Review PR snapshot
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request != null && github.event.issue.state == 'open' &&
+      github.event.comment.body == '/try-review-again')
+    concurrency:
+      group: pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

@@ -22,6 +22,8 @@ AUDIT_CONTEXT = "Trusted PR Security Audit"
 AUDIT_MARKER = "<!-- pr-review-agent:audit:v2 head="
 FINDING_MARKER = "<!-- pr-review-agent:finding:v1 -->"
 REVIEW_SECTION = "### Code Review"
+INCOMPLETE_TITLE = f"{REVIEW_SECTION} · ⚠️ INCOMPLETE"
+RETRY_COMMAND = "/try-review-again"
 INLINE_LABEL = re.compile(
     r"^(?:🟠|🔴) \*\*\[(REVIEW|SECURITY|COPYRIGHT)\](?:\[(HIGH|MEDIUM|LOW)\])?\*\* "
 )
@@ -86,19 +88,55 @@ def workflow_url(repo):
     return f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
 
 
+def can_retry(repo, pr, comment):
+    author = comment["user"]
+    if pr["state"] != "open" or pr.get("draft") or author["type"] != "User":
+        return False
+    card = review_card(bot_comments(repo, pr["number"]))
+    marker = f"{AUDIT_MARKER}{pr['head']['sha']} -->\n"
+    if (
+        not card
+        or not card["body"].startswith(marker)
+        or f"\n{INCOMPLETE_TITLE} · [Review run](" not in card["body"]
+        # A queued command must not retry a newer failure.
+        or comment["created_at"] <= card["updated_at"]
+    ):
+        return False
+    if author["id"] == pr["user"]["id"]:
+        return True
+    permission = gh_json(f"repos/{repo}/collaborators/{author['login']}/permission")
+    return permission["permission"] in {"write", "maintain", "admin"}
+
+
+def requested_pr(repo, event_name, event):
+    if event_name == "pull_request_target":
+        request = event.get("pull_request", {})
+    elif event_name == "issue_comment":
+        request = event["issue"]
+        if (
+            event["action"] != "created"
+            or not request.get("pull_request")
+            or event["comment"]["body"].strip() != RETRY_COMMAND
+        ):
+            return None
+    else:
+        raise ValueError(f"unsupported event: {event_name}")
+    if request.get("number") is None or request.get("draft"):
+        return None
+    pr = gh_json(f"repos/{repo}/pulls/{request['number']}")
+    if event_name == "issue_comment" and not can_retry(repo, pr, event["comment"]):
+        return None
+    return pr
+
+
 def prepare_main():
     repo = os.environ["GITHUB_REPOSITORY"]
-    event_name = os.environ["GITHUB_EVENT_NAME"]
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    pr = requested_pr(repo, os.environ["GITHUB_EVENT_NAME"], event)
     output = Path(os.environ["GITHUB_OUTPUT"])
-    if event_name != "pull_request_target":
-        raise ValueError(f"unsupported event: {event_name}")
-
-    pr_event = event.get("pull_request", {})
-    number = pr_event.get("number")
     values = {"should_run": "false"}
-    if number is not None and not pr_event.get("draft", False):
-        pr = gh_json(f"repos/{repo}/pulls/{number}")
+    if pr is not None:
+        number = pr["number"]
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         validate_snapshot({"head_sha": head, "base_sha": base})
         required = recorded_approval(repo, number, head, base) is None
@@ -330,15 +368,19 @@ def parse_answer(text):
             raise ValueError("duplicate JSON field")
         return obj
 
-    text = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
-    answer = json.loads(
-        fenced[1] if fenced else text,
-        object_pairs_hook=unique_fields,
-        parse_constant=invalid_constant,
-    )
-    if not isinstance(answer, dict):
-        raise ValueError("expected one JSON object")
+    text = text.strip().lstrip("\ufeff").strip()
+    if not text:
+        raise ValueError("empty Agent response")
+    start = text.find("{")
+    if start < 0:
+        raise ValueError(f"no JSON object in Agent response ({len(text)} characters)")
+
+    # Cursor can include progress prose and Markdown fences around the final object.
+    # Decode once, never search inside a malformed answer for a usable sub-object.
+    decoder = json.JSONDecoder(object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    answer, end = decoder.raw_decode(text, start)
+    if any(char in text[:start] or char in text[end:] for char in "{}[]"):
+        raise ValueError("expected exactly one top-level JSON object in Agent response")
     return answer
 
 
@@ -1062,7 +1104,10 @@ def retained_discussions(card, cached_checks=""):
 
 
 def incomplete_review(repo):
-    return f"{REVIEW_SECTION} · ⚠️ INCOMPLETE · [Review run]({workflow_url(repo)})"
+    return (
+        f"{INCOMPLETE_TITLE} · [Review run]({workflow_url(repo)})\n\n"
+        f"PR 作者或维护者可评论 `{RETRY_COMMAND}` 重试。"
+    )
 
 
 def render_review(links, repo):
