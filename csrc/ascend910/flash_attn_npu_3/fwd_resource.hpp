@@ -5,6 +5,7 @@
 
 #include "catlass/arch/arch.hpp"
 #include "kernel_operator.h"
+#include "fused_task.h"
 
 namespace Catlass::Arch {
 
@@ -47,5 +48,16 @@ struct ForwardResource910 {
 };
 
 } // namespace Catlass::Arch
+
+namespace fa_pack {
+// The source has a fixed NZ pitch even when L1 consumes a smaller slice.
+template <uint32_t TileRows, class T>
+__aicore__ inline void LoadTile(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t dim, uint32_t rows)
+{
+    const auto blocks = static_cast<uint16_t>((dim + C0 - 1) / C0);
+    const auto length = static_cast<uint16_t>((rows + C0 - 1) / C0 * C0);
+    AscendC::DataCopy(dst, src, AscendC::DataCopyParams{blocks, length, static_cast<uint16_t>(TileRows - length), 0});
+}
+} // namespace fa_pack
 
 #endif // FLASH_ATTN_NPU_3_910_FWD_RESOURCE_HPP

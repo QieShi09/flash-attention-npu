@@ -55,6 +55,119 @@ using fa_window::NormalizeAttentionWindow;
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+namespace {
+// The host reserves both NZ planes. The fused kernel fills them before attention.
+struct KVPreprocessContext {
+    at::Tensor buffer;
+    fa_pack::Plan plan{};
+};
+
+void SetKVArgs(FwdLaunchArgs& args, const KVPreprocessContext& context, uint8_t* key, uint8_t* value,
+               uint8_t* blockTable, bool paged)
+{
+    if (!context.buffer.defined()) {
+        args.kDevice = key;
+        args.vDevice = value;
+        args.blockTableDevice = blockTable;
+        args.paged_KV = paged;
+        return;
+    }
+
+    // Only preprocessing reads the original pages. Attention reads contiguous NZ planes.
+    args.packSource = {key, value, blockTable, context.plan};
+    args.kDevice = static_cast<uint8_t*>(context.buffer.data_ptr());
+    args.vDevice = args.kDevice + context.buffer.nbytes() / 2;
+    args.blockTableDevice = nullptr;
+    args.paged_KV = false;
+}
+
+// For TND, q and k are upper bounds for allocating the optional buffer.
+// The device checks reuse across the actual sequences before packing.
+KVPreprocessContext PrepareKVPreprocess(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value, int64_t batch,
+    int64_t k, int64_t q, int64_t qHeads, bool causal, const at::Tensor& table = {},
+    const at::Tensor& cuKv = {})
+{
+    const bool tnd = cuKv.defined();
+    const auto dtype = key.scalar_type();
+    if (key.dim() != (tnd ? 3 : 4) || (dtype != at::kBFloat16 && dtype != at::kHalf) || value.scalar_type() != dtype ||
+        !key.is_contiguous() || !value.is_contiguous() || key.sizes() != value.sizes() || batch <= 0 ||
+        batch > INT32_MAX || k <= 0 || k > INT32_MAX || q <= 0 || q > INT32_MAX || qHeads <= 0 || qHeads > INT32_MAX) {
+        return {};
+    }
+    if (tnd &&
+        (table.defined() || cuKv.numel() != batch + 1 || !cuKv.is_contiguous() || cuKv.scalar_type() != at::kInt ||
+         cuKv.device() != key.device() || key.size(0) > INT32_MAX || query.dim() != 3 || query.size(0) > INT32_MAX)) {
+        return {};
+    }
+    const int64_t heads = key.size(-2), dim = key.size(-1);
+    if (heads <= 0 || heads > 256 || qHeads % heads || dim <= 0 || dim > 256 ||
+        (!tnd && !table.defined() && (key.size(0) != batch || key.size(1) != k))) {
+        return {};
+    }
+    uint32_t minScans = fa_pack::NzMinScans(dim, heads, k);
+    if (minScans == 0) {
+        return {};
+    }
+    const int64_t width = fa_pack::NzWidth(dim);
+    const int64_t rows = (k + fa_pack::V_ROWS - 1) / fa_pack::V_ROWS * fa_pack::V_ROWS;
+    const int64_t bytesPerBatch = 4 * heads * rows * width;
+    if (batch > (4LL << 30) / bytesPerBatch) {
+        return {};
+    }
+    // Only dense inference can use the lower threshold within the smaller memory budget.
+    if (minScans < 16) {
+        const bool dense = query.defined() &&
+                           (tnd || (query.dim() == 4 && query.size(0) == batch && query.size(1) == q)) &&
+                           query.size(-2) == qHeads && query.size(-1) == dim && query.is_contiguous() &&
+                           query.scalar_type() == key.scalar_type() && !query.requires_grad() && !key.requires_grad() &&
+                           !value.requires_grad();
+        if (!dense || batch > (1280LL << 20) / bytesPerBatch) {
+            minScans = 16;
+        }
+    }
+    if (!fa_pack::EnoughScans(q, k, qHeads / heads, causal, minScans)) {
+        return {};
+    }
+    KVPreprocessContext kvPreprocess;
+    try {
+        kvPreprocess.buffer = at::empty({2, heads, batch, rows, width}, key.options());
+        kvPreprocess.plan = {static_cast<uint32_t>(batch),
+                             static_cast<uint32_t>(rows),
+                             static_cast<uint32_t>(heads),
+                             static_cast<uint32_t>(dim),
+                             static_cast<uint32_t>(width),
+                             static_cast<uint32_t>(key.size(tnd ? 0 : 1)),
+                             table.defined() ? static_cast<uint32_t>(table.size(1)) : 0U,
+                             table.defined() ? static_cast<uint32_t>(key.size(0)) : 0U,
+                             tnd ? minScans : 0U};
+    } catch (const c10::OutOfMemoryError&) {
+        return {};
+    }
+    return kvPreprocess;
+}
+
+KVPreprocessContext PrepareKVCachePreprocess(
+    const at::Tensor& key, const at::Tensor& value, const at::Tensor& table,
+    int64_t batch, int64_t k, int64_t q, int64_t heads, bool causal,
+    const int32_t* lengths)
+{
+    if (key.dim() != 4 || q < 1024 || k < 2048 || k % fa_pack::V_ROWS != 0 || batch <= 0 || !lengths ||
+        !std::all_of(lengths, lengths + batch, [k](int32_t length) { return length == k; })) {
+        return {};
+    }
+    if (table.defined()) {
+        const int64_t page = key.size(1);
+        if (page <= 0 || page % fa_pack::PACK_ROWS != 0 || k % page != 0 || key.numel() > UINT32_MAX ||
+            table.dim() != 2 || table.size(0) != batch || table.size(1) < k / page || table.scalar_type() != at::kInt ||
+            table.device() != key.device() || !table.is_contiguous() || table.numel() > INT32_MAX) {
+            return {};
+        }
+    }
+    return PrepareKVPreprocess({}, key, value, batch, k, q, heads, causal, table);
+}
+} // namespace
+
 // Host-side implementation of the torch-free OpCommand bridge declared in
 // the kernel-side dispatch headers; the v3 backward dispatch TUs (ASC) call
 // it.
@@ -441,6 +554,7 @@ std::vector<at::Tensor> mha_fwd(
     uint8_t* tilingDevice = nullptr;
     uint8_t* maskDevice = nullptr;
     bool flashDecodeFlag = false;
+    KVPreprocessContext kvPreprocess;
     bool is_local = false;
     bool has_softcap = (softcap > 0.0f);
 
@@ -462,6 +576,8 @@ std::vector<at::Tensor> mha_fwd(
         MlaDecodePerf::MatchesShape(seqlen_q, num_heads, num_heads_k, head_size_og, k.size(-1), head_size_v);
     TORCH_CHECK(has_q_v || !mlaDecodePerfShape, "MLA decode performance shape requires q_v");
 
+    const bool denseAttention = !paged_KV && !is_bnsd && !is_mla && !has_softcap && !appendKV && !seqused_k_ &&
+                                !seqused_q_ && num_splits <= 1 && !is_varlen_q && !is_varlen_kv;
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
         TORCH_CHECK(schedMd.dtype() == at::kByte, "scheduler_metadata must be a byte tensor");
@@ -510,6 +626,10 @@ std::vector<at::Tensor> mha_fwd(
             wsSplit = partialRowsUpper * (static_cast<int64_t>(head_size_v) + 1) * sizeof(float);
         }
         workspace_tensor = at::empty({wsBase + wsSplit}, at::device(at::kPrivateUse1).dtype(at::kByte));
+        // Reserve mandatory storage first so only optional staging needs an OOM fallback.
+        if (denseAttention && !is_local) {
+            kvPreprocess = PrepareKVPreprocess(q, k, v, batch_size, kvSeqlenBound, seqlen_q, num_heads, is_causal);
+        }
         launchBlockDim = blockDim;
         if (mlaDecodePerfShape && !is_local) {
             const uint32_t groupSize = static_cast<uint32_t>(num_heads / num_heads_k);
@@ -720,6 +840,14 @@ std::vector<at::Tensor> mha_fwd(
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
         maskDevice = (is_causal || is_local) ? static_cast<uint8_t*>(mask_gpu_tensor.data_ptr()) : nullptr;
+        if (denseAttention && !flashDecodeFlag && !is_local) {
+            kvPreprocess = PrepareKVPreprocess(q, k, v, batch_size, maxKVSeqlenCalc, minQSeqlenCalc, num_heads, is_causal);
+        } else if (!is_varlen_q && !is_varlen_kv && !is_bnsd && seqused_k_ && !seqused_q_ && !kv_batch_idx_ &&
+                   !appendKV && !is_mla && !has_softcap && !flashDecodeFlag && !is_local && num_splits <= 1 &&
+                   seqlen_q >= 1024) {
+            kvPreprocess = PrepareKVCachePreprocess(k, v, block_table, batch_size, maxKVSeqlenCalc, seqlen_q, num_heads,
+                                          is_causal, seqlens_k_cpu);
+        }
     }
 
     at::Tensor seqlenk_gpu_tensor;
@@ -749,6 +877,7 @@ std::vector<at::Tensor> mha_fwd(
     uint32_t fftsLen{0};
     rtError_t error = rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
     auto qDevice = static_cast<uint8_t*>(q.data_ptr());
+    auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
     auto kDevice = static_cast<uint8_t*>(k.data_ptr());
     auto vDevice = static_cast<uint8_t*>(v.data_ptr());
     uint8_t* blockTableDevice = nullptr;
@@ -763,14 +892,12 @@ std::vector<at::Tensor> mha_fwd(
     // Forward kernel launches live in fwd_dispatch_<dtype>_<layout>.cpp. The layout
     // template argument is selected from the host `layout` code; dtype and
     // paged/causal are resolved in dispatch; FD is selected on device.
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
 
     FwdLaunchArgs fwd_args;
     fwd_args.launchBlockDim = launchBlockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.has_softcap = has_softcap;
@@ -782,12 +909,9 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     fwd_args.qvDevice = has_q_v ? static_cast<uint8_t*>(q_v_.value().data_ptr()) : nullptr;
     fwd_args.qDevice = qDevice;
-    fwd_args.kDevice = kDevice;
-    fwd_args.vDevice = vDevice;
     fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_new_.value().data_ptr()) : nullptr;
     fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_new_.value().data_ptr()) : nullptr;
     fwd_args.maskDevice = maskDevice;
-    fwd_args.blockTableDevice = blockTableDevice;
     fwd_args.oDevice = oDevice;
     fwd_args.softmaxLseDevice = softmaxLseDevice;
     fwd_args.qSeqDevice = qSeqDevice;
@@ -805,6 +929,17 @@ std::vector<at::Tensor> mha_fwd(
         paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U,
     };
+    const auto validUsed = [&](const std::optional<at::Tensor>& used) {
+        return !used || (used->numel() == batch_size && used->is_contiguous() && used->scalar_type() == at::kInt &&
+                         used->device() == k.device());
+    };
+    if (fwd_args.layout == FaiKenel::inputLayout::TND && is_varlen_q && is_varlen_kv && validUsed(seqused_q_) &&
+        validUsed(seqused_k_) && !paged_KV && !is_mla && !flashDecodeFlag && !is_local && !has_softcap && !appendKV &&
+        !kv_batch_idx_ && num_splits <= 1) {
+        kvPreprocess =
+            PrepareKVPreprocess(q, k, v, batch_size, max_seqlen_k_.value_or(0), seqlen_q, num_heads, is_causal, {}, cu_seqlens_k);
+    }
+    SetKVArgs(fwd_args, kvPreprocess, kDevice, vDevice, blockTableDevice, paged_KV);
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.launchBlockDim,
         {"910/FA3/FAInfer",
@@ -822,7 +957,8 @@ std::vector<at::Tensor> mha_fwd(
                       {"softmax_scale", softmax_scale}, {"softcap", softcap},
                       {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
                       {"num_splits", fa_profile::When((paged_KV && is_varlen_q) || mlaDecodePerfShape, num_splits)})},
-        [fwd_args, layout] {
+        [fwd_args, layout, kvBuffer = kvPreprocess.buffer] {
+            (void)kvBuffer; // Keep the optional allocation alive until the deferred launch.
             switch (layout) {
             case 0:
                 launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);

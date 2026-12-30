@@ -89,6 +89,87 @@ AlibiSlopes set_params_alibi(const std::optional<at::Tensor>& alibi_slopes_, int
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+namespace {
+// The host reserves both NZ planes. The fused kernel fills them before attention.
+struct KVPreprocessContext {
+    at::Tensor buffer;
+    uint8_t* ptr = nullptr;
+    uint32_t rows = 0;
+    uint32_t sourceRows = 0;
+};
+
+struct KVPreprocessSize {
+    int64_t width;
+    int64_t rows;
+    int64_t totalRows;
+    uint64_t bytes;
+};
+
+KVPreprocessSize GetKVPreprocessSize(const at::Tensor& key, int64_t batch, int64_t k, bool tnd)
+{
+    const int64_t width = KernelCommon::NzWidth(key.size(-1));
+    const int64_t rows = KernelCommon::AlignUp<int64_t>(k, KernelCommon::MAX_KV_STACK_LEN);
+    const uint64_t totalRows = KernelCommon::NzRowsPerHead(batch, rows, key.size(0), tnd);
+    const uint64_t bytesPerRow = 2ULL * key.element_size() * key.size(-2) * width;
+    // Check the 4 GiB budget before multiplying to avoid overflow.
+    if (bytesPerRow == 0 || totalRows > (4ULL << 30) / bytesPerRow) {
+        return {};
+    }
+    return {width, rows, static_cast<int64_t>(totalRows), totalRows * bytesPerRow};
+}
+
+KVPreprocessContext PrepareKVPreprocess(const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+                                        int64_t batch, int64_t k, int64_t q, int64_t qHeads, bool causal)
+{
+    // K and V share the same linear source offsets and NZ plane size.
+    if (!key.is_contiguous() || !value.is_contiguous() || key.sizes() != value.sizes()) {
+        return {};
+    }
+    const bool tnd = query.defined() && query.dim() == 3;
+    const int64_t heads = key.size(-2), dim = key.size(-1);
+
+    // Minimum KV reuse count required to enable NZ preprocessing.
+    uint32_t minScans = KernelCommon::NzMinScans(dim, heads, k);
+    if (minScans == 0) {
+        return {};
+    }
+    const auto size = GetKVPreprocessSize(key, batch, k, tnd);
+    if (size.bytes == 0) {
+        return {};
+    }
+    // Only dense inference can use the lower threshold within the smaller memory budget.
+    if (minScans < 16) {
+        const bool dense = query.defined() && query.is_contiguous() && !query.requires_grad() &&
+                           !key.requires_grad() && !value.requires_grad();
+        if (!dense || size.bytes > (1280ULL << 20)) {
+            minScans = 16;
+        }
+    }
+    const int64_t groupSize = qHeads / heads;
+    if (groupSize == 0) {
+        return {};
+    }
+    // Round the estimated TND scan count once, after accounting for shared KV heads.
+    const bool enoughReuse = tnd
+        ? KernelCommon::EstimateTndScans(query.size(0), key.size(0), batch, q, k, causal) * groupSize + 0.5 >= minScans
+        : KernelCommon::ReuseAtLeast(KernelCommon::VisibleRows(q, k, causal), k, groupSize, minScans);
+    if (!enoughReuse) {
+        return {};
+    }
+    KVPreprocessContext kvPreprocess;
+    try {
+        kvPreprocess.buffer = at::empty({2, heads, size.totalRows, size.width}, key.options());
+        kvPreprocess.ptr = static_cast<uint8_t*>(kvPreprocess.buffer.data_ptr());
+        kvPreprocess.rows = static_cast<uint32_t>(size.rows);
+        kvPreprocess.sourceRows = static_cast<uint32_t>(key.size(tnd ? 0 : 1));
+    } catch (const c10::OutOfMemoryError&) {
+        return {};
+    }
+    return kvPreprocess;
+}
+
+} // namespace
+
 // Host-side implementation of the torch-free OpCommand bridge declared in
 // the kernel-side dispatch headers; the v2 backward / varlen dispatch TUs
 // (ASC) call it.
@@ -470,6 +551,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     at::Tensor softmaxlse =
         at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
     AlibiSlopes alibi = set_params_alibi(alibi_slopes_, batch_size, num_heads);
+    KVPreprocessContext kvPreprocess;
 
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
@@ -543,8 +625,10 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         tiling_cpu_ptr->set_maxQSeqlen(seqlen_q);
         // Append-KV: total S per batch = old (cached) + new.
         int32_t max_kv_seqlen = 0;
+        bool uniformKv = true;
         for (int32_t i = 0; i < batch_size; i++) {
             int32_t kvSeqlenOld = seqlens_k_cpu[i];
+            uniformKv &= kvSeqlenOld == seqlens_k_cpu[0];
             max_kv_seqlen = std::max(max_kv_seqlen, kvSeqlenOld + static_cast<int32_t>(kvNewSeqlen));
         }
         tiling_cpu_ptr->set_maxKvSeqlen(static_cast<uint32_t>(max_kv_seqlen));
@@ -672,6 +756,22 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         }
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
+        if (!is_bnsd && !appendKV && !is_local && !has_softcap && !alibi_slopes_ && !cache_batch_idx_ &&
+            !flashDecodeFlag && num_splits <= 1 && seqlen_q >= 1024 && uniformKv && max_kv_seqlen >= 2048 &&
+            max_kv_seqlen % KernelCommon::MAX_KV_STACK_LEN == 0) {
+            // Dense conversion steps by active length. Paged strips must fit in a single page.
+            const bool packable = paged_KV ? page_block_size > 0 &&
+                                                 page_block_size % KernelCommon::KV_PREPROCESS_ROWS == 0 &&
+                                                 max_kv_seqlen % page_block_size == 0 &&
+                                                 max_num_blocks_per_seq >= max_kv_seqlen / page_block_size &&
+                                                 kcache.numel() <= UINT32_MAX && block_table.is_contiguous() &&
+                                                 block_table.numel() <= INT32_MAX
+                                           : kv_seqlen_allocated == max_kv_seqlen;
+            if (packable) {
+                kvPreprocess =
+                    PrepareKVPreprocess({}, kcache, vcache, batch_size, max_kv_seqlen, seqlen_q, num_heads, is_causal);
+            }
+        }
     }
 
     uint64_t fftsAddr{0};
@@ -697,7 +797,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
+    fwd_args.paged_KV = paged_KV && !kvPreprocess.ptr;
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = flashDecodeFlag;
@@ -718,6 +818,12 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+
+    // For KV preprocessing.
+    fwd_args.kvPreprocessDevice = kvPreprocess.ptr;
+    fwd_args.kvPreprocessRows = kvPreprocess.rows;
+    fwd_args.kvSourceRows = kvPreprocess.sourceRows;
+
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd_kvcache",
                            FA_DFX_IN({"q", q}, {"k_cache", kcache}, {"v_cache", vcache}, mask_gpu_tensor,
@@ -839,6 +945,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     auto softmaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmaxlse.data_ptr()));
 
     AlibiSlopes alibi = set_params_alibi(alibi_slopes_, batch_size, num_heads);
+    KVPreprocessContext kvPreprocess;
 
     // ffts related
     uint64_t fftsAddr{0};
@@ -959,6 +1066,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.data_ptr()));
+        if (!is_bnsd && !is_local && !has_dropout && !has_softcap && !alibi_slopes_) {
+            kvPreprocess = PrepareKVPreprocess(q, k, v, batch_size, seqlen_k, seqlen_q, num_heads, is_causal);
+        }
     }
 
     // device ptrs
@@ -1001,6 +1111,12 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+
+    // For KV preprocessing.
+    fwd_args.kvPreprocessDevice = kvPreprocess.ptr;
+    fwd_args.kvPreprocessRows = kvPreprocess.rows;
+    fwd_args.kvSourceRows = kvPreprocess.sourceRows;
+
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd",
                            FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"alibi_slopes", alibi_slopes_},
@@ -1345,13 +1461,21 @@ std::vector<at::Tensor> mha_varlen_fwd(
     auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.data_ptr()));
     auto softmaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmaxlse.data_ptr()));
 
+    KVPreprocessContext kvPreprocess;
+    if (!paged_KV && !has_dropout && !is_local && !has_softcap && !alibi_slopes_ && !return_softmax &&
+        cu_seqlens_q.scalar_type() == at::kInt && cu_seqlens_k.scalar_type() == at::kInt &&
+        cu_seqlens_q.is_contiguous() && cu_seqlens_k.is_contiguous() && cu_seqlens_k.numel() == batch_size + 1 &&
+        q.size(0) <= INT32_MAX && k.size(0) <= INT32_MAX) {
+        kvPreprocess = PrepareKVPreprocess(q, k, v, batch_size, max_seqlen_k, max_seqlen_q, num_heads, is_causal);
+    }
+
     // TND forward (varlen-packed Q/K/V); no flash-decode in the varlen path.
     FwdLaunchArgs fwd_args;
     fwd_args.blockDim = blockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
+    fwd_args.paged_KV = paged_KV && !kvPreprocess.ptr;
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = false;
@@ -1373,6 +1497,12 @@ std::vector<at::Tensor> mha_varlen_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+
+    // For KV preprocessing.
+    fwd_args.kvPreprocessDevice = kvPreprocess.ptr;
+    fwd_args.kvPreprocessRows = kvPreprocess.rows;
+    fwd_args.kvSourceRows = kvPreprocess.sourceRows;
+
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
         {"910/FA2/varlen_fwd",

@@ -14,6 +14,7 @@
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "fwd_resource.hpp"
+#include "fwd_dispatch.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "online_softmax.hpp"
@@ -33,6 +34,216 @@
 #include "kernel_operator.h"
 #include "tilingdata.h"
 #include "drop_mask_compact.h"
+
+namespace SplitFuse {
+// Every core checks the same active prefix of each read-only page-table row.
+// This gives a uniform decision before the MIX barrier, including idle cores.
+__aicore__ inline bool ValidPages(const AscendC::GlobalTensor<int32_t>& index, uint32_t batches, uint32_t active,
+                                  uint32_t pageStride, uint32_t pages)
+{
+    for (uint32_t batch = 0; batch < batches; ++batch) {
+        for (uint32_t col = 0; col < active; ++col) {
+            if (static_cast<uint32_t>(index.GetValue(batch * pageStride + col)) >= pages) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Signal an invalid mapping deterministically without a host sync or a device trap.
+// 0x7fc07fc0 encodes a float NaN or two NaNs in either FP16 or BF16.
+template <class Resource>
+__aicore__ inline void InvalidOutputs(Resource& resource, GM_ADDR output, GM_ADDR lse, uint64_t rows, uint32_t dim)
+{
+#ifdef __DAV_C220_VEC__
+    using namespace AscendC;
+    constexpr uint32_t chunk = 1024;
+    auto fill = resource.ubBuf.template GetBufferByByte<uint32_t>(0);
+    Duplicate(fill, 0x7fc07fc0U, chunk);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    for (uint32_t plane = 0; plane < 2; ++plane) {
+        GlobalTensor<uint32_t> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(plane ? lse : output));
+        const uint64_t words = plane ? rows : rows * dim / 2;
+        for (uint64_t i = GetBlockIdx() * chunk; i < words; i += 2U * GetBlockNum() * chunk) {
+            // A partial Q tile can leave fewer than 32 bytes in either plane.
+            const uint32_t count = static_cast<uint32_t>(words - i < chunk ? words - i : chunk);
+            DataCopyPad(dst[i], fill, DataCopyExtParams(1, count * sizeof(uint32_t), 0, 0, 0));
+        }
+    }
+#endif
+}
+
+// FP16/BF16 BSND or TND. Preprocessed sequences start on tile boundaries. Pages span full strips.
+// Both engines write the same NZ layout [H, tile, width / 16, tileRows, 16].
+// Each 64-row strip owns disjoint NZ blocks even within a shared tile.
+template <class Resource>
+__aicore__ __attribute__((noinline)) bool
+PreprocessKVBeforeAttention(Resource& resource, const KernelCommon::FAIKernelParams& params, GM_ADDR preprocessedV,
+                            uint32_t width, uint32_t tokens, GM_ADDR cuKv)
+{
+    using namespace AscendC;
+    const auto tiling = reinterpret_cast<__gm__ FAInferTilingData*>(params.tiling);
+    const uint32_t batches = tiling->batch;
+    const uint32_t heads = tiling->kvHeads;
+    const uint32_t dim = tiling->embeddingSize;
+    const uint32_t qHeads = tiling->numHeads;
+    const uint32_t pageStride = params.blockTables ? tiling->maxNumBlocksPerBatch : 0;
+    const uint32_t alignedRows = params.kvPreprocessRows;
+    const uint32_t sourceRows = params.kvSourceRows;
+    using KernelCommon::NZ_DIM_ALIGNMENT;
+    constexpr uint32_t rows = KernelCommon::KV_PREPROCESS_ROWS;
+    static_assert(KernelCommon::L1_MAX_N_NUM % rows == 0 && KernelCommon::MAX_KV_STACK_LEN % rows == 0);
+    const bool compact = tokens < static_cast<uint64_t>(batches) * alignedRows;
+    const uint32_t tasks = tokens / rows * heads * 2U;
+    const uint32_t cores = GetBlockNum();
+    // Nd2NzParams::srcDValue is 16-bit. On wider source pitches the
+    // two AIV lanes take all strips and the AIC still joins the barrier.
+    const uint32_t pitch = heads * dim;
+    // TND stores the total source rows. Aligned uniform sequences need no prefix lookup.
+    const bool remap = cuKv ? (compact || sourceRows != tokens) : !pageStride && sourceRows != alignedRows;
+    GlobalTensor<int32_t> prefix, qPrefix;
+    if (cuKv && remap) {
+        prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(cuKv));
+        qPrefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.actualQseqlen));
+    }
+    const uint32_t cubeWorkers = pitch <= UINT16_MAX ? cores : 0U;
+    const uint32_t workers = cubeWorkers + 2U * cores;
+    GlobalTensor<int32_t> index;
+    if (pageStride) {
+        index.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.blockTables));
+        if (!ValidPages(index, batches, alignedRows / sourceRows, pageStride, tiling->numBlocks)) {
+            InvalidOutputs(resource, params.o, params.lse, static_cast<uint64_t>(batches) * tiling->maxQSeqlen * qHeads,
+                           dim);
+            SyncAll<false>();
+            return false;
+        }
+    }
+    const uint32_t bytes = rows * width * sizeof(uint16_t);
+    const uint16_t columns = static_cast<uint16_t>(width / NZ_DIM_ALIGNMENT);
+    GlobalTensor<uint16_t> srcK, srcV, dstK, dstV;
+    srcK.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(params.k));
+    srcV.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(params.v));
+    dstK.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(params.kvPreprocessDevice));
+    dstV.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(preprocessedV));
+
+#ifdef __DAV_C220_CUBE__
+    const uint32_t worker = cubeWorkers ? GetBlockIdx() : tasks;
+    Nd2NzParams load{};
+    load.ndNum = 1;
+    load.nValue = rows;
+    load.dValue = dim;
+    load.srcDValue = pitch;
+    load.dstNzC0Stride = rows;
+    load.dstNzNStride = 1;
+#else
+    // In a 1:2 MIX launch AIV block IDs are already flattened.
+    const uint32_t worker = cubeWorkers + GetBlockIdx();
+    DataCopyExtParams load{rows, dim * 2U, (pitch - dim) * 2U, 0, 0};
+    const DataCopyPadExtParams<uint16_t> zero{true, 0, static_cast<uint8_t>(width - dim), 0};
+    const CopyRepeatParams reorder{rows, 1, 1, columns};
+#endif
+    // Release each slot only after its GM write. Drain both flags before
+    // the attention prologue reuses the same events and local memory.
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    // Workers visit strips in descending order. Walk each prefix boundary at most once.
+    uint32_t sequence = batches;
+    uint32_t sequenceOffset = tokens;
+    uint32_t slot = 0;
+    for (uint32_t task = worker; task < tasks; task += workers) {
+        const bool isV = (task & 1U) != 0;
+        const uint32_t head = (task / 2U) % heads;
+        const uint32_t strip = (task / 2U / heads) * rows;
+        // Traverse backwards so the first tiles are written last.
+        const uint32_t token = tokens - rows - strip;
+        uint32_t srcToken = token;
+        if (pageStride != 0) {
+            const uint32_t batch = token / alignedRows;
+            const uint32_t row = token % alignedRows;
+            const uint32_t page = static_cast<uint32_t>(index.GetValue(batch * pageStride + row / sourceRows));
+            srcToken = page * sourceRows + row % sourceRows;
+        } else if (remap) {
+            if (compact) {
+                while (token < sequenceOffset) {
+                    --sequence;
+                    sequenceOffset = KernelCommon::TndNzOffset(prefix.GetValue(sequence), sequence);
+                }
+            } else {
+                sequence = token / alignedRows;
+                sequenceOffset = sequence * alignedRows;
+            }
+            const uint32_t row = token - sequenceOffset;
+            const uint32_t start = cuKv ? prefix.GetValue(sequence) : sequence * sourceRows;
+            uint32_t length = sourceRows;
+            if (cuKv) {
+                if (qPrefix.GetValue(sequence) == qPrefix.GetValue(sequence + 1)) {
+                    continue;
+                }
+                length = prefix.GetValue(sequence + 1) - start;
+            }
+            if (row >= length) {
+                continue;
+            }
+            srcToken = start + row;
+            const uint32_t left = length - row;
+            const uint16_t validRows = static_cast<uint16_t>(left < rows ? left : rows);
+#ifdef __DAV_C220_CUBE__
+            load.nValue = validRows;
+#else
+            load.blockCount = validRows;
+#endif
+        }
+        const uint32_t tile = isV ? KernelCommon::MAX_KV_STACK_LEN : KernelCommon::L1_MAX_N_NUM;
+        const uint64_t src = (static_cast<uint64_t>(srcToken) * heads + head) * dim;
+        const uint64_t dst = (static_cast<uint64_t>(head) * tokens + token / tile * tile) * width +
+                             token % tile * NZ_DIM_ALIGNMENT;
+        const auto event = static_cast<event_t>(slot);
+        WaitFlag<HardEvent::MTE3_MTE2>(event);
+#ifdef __DAV_C220_CUBE__
+        auto out = resource.l1Buf.template GetBufferByByte<uint16_t>(slot * bytes);
+        DataCopy(out, (isV ? srcV : srcK)[src], load);
+        if (load.nValue < rows) {
+            // The consumer aligns its row count to 16. Clear the suffix of each NZ column in L1.
+            InitConstValue(out[load.nValue * NZ_DIM_ALIGNMENT],
+                           InitConstValueParams<uint16_t>(columns, rows - load.nValue, load.nValue, 0));
+        }
+        SetFlag<HardEvent::MTE2_MTE3>(event);
+        WaitFlag<HardEvent::MTE2_MTE3>(event);
+#else
+        auto in = resource.ubBuf.template GetBufferByByte<uint16_t>(slot * bytes);
+        auto out = resource.ubBuf.template GetBufferByByte<uint16_t>((slot + 2U) * bytes);
+        DataCopyPad(in, (isV ? srcV : srcK)[src], load, zero);
+        SetFlag<HardEvent::MTE2_V>(event);
+        WaitFlag<HardEvent::MTE2_V>(event);
+        if (load.blockCount < rows) {
+            Duplicate(in[load.blockCount * width], static_cast<uint16_t>(0), (rows - load.blockCount) * width);
+            PipeBarrier<PIPE_V>();
+        }
+        for (uint32_t col = 0; col < width; col += 128U) {
+            const uint64_t valid = width - col < 128U ? width - col : 128U;
+            Copy<uint16_t>(out[col * rows], in[col], valid, static_cast<uint8_t>(rows), reorder);
+        }
+        SetFlag<HardEvent::V_MTE3>(event);
+        WaitFlag<HardEvent::V_MTE3>(event);
+#endif
+        DataCopy((isV ? dstV : dstK)[dst], out, DataCopyParams{columns, rows, 0, static_cast<uint16_t>(tile - rows)});
+        SetFlag<HardEvent::MTE3_MTE2>(event);
+        slot ^= 1U;
+    }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    // Every AIC and AIV participates, including workers with no strips.
+#ifdef __DAV_C220_VEC__
+    SetVectorMask<int8_t>(~uint64_t{0}, ~uint64_t{0});
+#endif
+    SyncAll<false>();
+    return true;
+}
+} // namespace SplitFuse
+
 using namespace Catlass;
 using namespace KernelCommon;
 
@@ -154,6 +365,34 @@ class FAInferKernel {
         kvHeads = fATilingData->kvHeads;
         embed = fATilingData->embeddingSize;
         embedV = fATilingData->embeddingSizeV;
+        kvPreprocessBatchStride = 0;
+        uint64_t kvPreprocessHeadStride = 0;
+        GM_ADDR inputK = params.k;
+        GM_ADDR inputV = params.v;
+        uint32_t vWidth = embedV;
+        if constexpr (INPUT_LAYOUT != FaiKenel::inputLayout::BNSD && !PAGED_CACHE_FLAG) {
+            // All launched cores, including those with no Q tiles, must join the barrier.
+            if (params.kvPreprocessDevice != nullptr) {
+                const uint32_t width = KernelCommon::NzWidth(embed);
+                const uint64_t stride = static_cast<uint64_t>(params.kvPreprocessRows) * width;
+                const uint64_t totalRows = KernelCommon::NzRowsPerHead(
+                    batch, params.kvPreprocessRows, params.kvSourceRows, INPUT_LAYOUT == FaiKenel::inputLayout::TND);
+                GM_ADDR preprocessedV = params.kvPreprocessDevice + totalRows * width * kvHeads * sizeof(uint16_t);
+                GM_ADDR cuKv = INPUT_LAYOUT == FaiKenel::inputLayout::TND ? params.actualKvseqlen : nullptr;
+                if (!PreprocessKVBeforeAttention(resource, params, preprocessedV, width,
+                                                 static_cast<uint32_t>(totalRows), cuKv)) {
+                    return;
+                }
+                inputK = params.kvPreprocessDevice;
+                inputV = preprocessedV;
+                kvPreprocessBatchStride = stride;
+                kvPreprocessHeadStride = totalRows * width;
+                vWidth = width;
+            }
+        }
+        compactTnd = kvPreprocessHeadStride < kvPreprocessBatchStride * batch;
+        blockMmadQK.usePreprocessedKV = kvPreprocessBatchStride != 0;
+        blockMmadPV.usePreprocessedKV = kvPreprocessBatchStride != 0;
         pagedBlockSize = fATilingData->blockSize;
         maxNumBlocksPerBatch = fATilingData->maxNumBlocksPerBatch;
         firstBatchTaskNum = fATilingData->firstBatchTaskNum;
@@ -185,9 +424,9 @@ class FAInferKernel {
         AscendC::GlobalTensor<ElementQ> gQ;
         gQ.SetGlobalBuffer((__gm__ ElementQ*)params.q);
         AscendC::GlobalTensor<ElementK> gK;
-        gK.SetGlobalBuffer((__gm__ ElementK*)params.k);
+        gK.SetGlobalBuffer((__gm__ ElementK*)inputK);
         AscendC::GlobalTensor<ElementK> gV;
-        gV.SetGlobalBuffer((__gm__ ElementK*)params.v);
+        gV.SetGlobalBuffer((__gm__ ElementK*)inputV);
         AscendC::GlobalTensor<ElementMask> gMask;
         gMask.SetGlobalBuffer((__gm__ ElementMask*)params.mask);
         AscendC::GlobalTensor<int32_t> gBlockTable;
@@ -259,6 +498,11 @@ class FAInferKernel {
             kvHeadStrideK = static_cast<uint64_t>(embed);
             kvHeadStrideV = static_cast<uint64_t>(embedV);
         }
+        if (kvPreprocessBatchStride != 0U) {
+            // Each KV head spans all sequences. Batch boundaries start on whole tiles.
+            strideK = strideV = vWidth;
+            kvHeadStrideK = kvHeadStrideV = kvPreprocessHeadStride;
+        }
         // O is written as contiguous BSND (b, s, h, dv) regardless of the input
         // layout: the token stride is qHeads*embedV and the head stride is embedV.
         strideO = static_cast<uint64_t>(qHeads * embedV);
@@ -290,7 +534,7 @@ class FAInferKernel {
 
         uint32_t kDynNum = RoundUp(embed, NUM_128);
         kDynNum = kDynNum < NUM_256 ? NUM_256 : kDynNum;
-        uint32_t maxQKPL1Size = L1_MAX_SIZE - embedV * MAX_KV_STACK_LEN * sizeof(ElementV);
+        uint32_t maxQKPL1Size = L1_MAX_SIZE - vWidth * MAX_KV_STACK_LEN * sizeof(ElementV);
         uint32_t maxQL1Size = Q_TILE_CEIL * kDynNum * sizeof(ElementQ);
         uint32_t maxNDynNum =
             ((maxQKPL1Size - maxQL1Size) / kDynNum / sizeof(ElementV) / DOUBLE_BUFFER) / NUM_32 * NUM_32;
@@ -306,7 +550,7 @@ class FAInferKernel {
         // the QK/PV shared K/P region and the PV V region (the K and P tiles share one
         // L1 region across the QK/PV phases, so it must not be counted twice).
         uint32_t ndCopyL1Offset = L1_QK_SIZE + nDynNum * kDynNum * sizeof(ElementK) * DOUBLE_BUFFER +
-                                  embedV * MAX_KV_STACK_LEN * sizeof(ElementV);
+                                  vWidth * MAX_KV_STACK_LEN * sizeof(ElementV);
         blockMmadQK.init(resource, nDynNum, kDynNum, MAX_KV_STACK_LEN, 0, ndCopyL1Offset);
         blockMmadPV.init(resource, nDynNum, kPVDynNum, MAX_KV_STACK_LEN, L1_QK_SIZE);
 #endif
@@ -379,7 +623,7 @@ class FAInferKernel {
                         } else {
                             kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(BIdx)) + kvNewSeqlen;
                         }
-                    } else if (PAGED_CACHE_FLAG) {
+                    } else if (PAGED_CACHE_FLAG || hasActualKvSeqlen) {
                         kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(BIdx));
                     }
 
@@ -688,8 +932,13 @@ class FAInferKernel {
         uint64_t vBOffset = 0;
         uint64_t blockBOffset = 0;
         if constexpr (!PAGED_CACHE_FLAG) {
-            kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-            vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+            if (kvPreprocessBatchStride) {
+                kBOffset = vBOffset = compactTnd ? KernelCommon::TndNzOffset(prevKvSeqlenSum, BIdx) * strideK
+                                                 : static_cast<uint64_t>(BIdx) * kvPreprocessBatchStride;
+            } else {
+                kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
+                vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+            }
         } else {
             blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
         }
@@ -797,7 +1046,7 @@ class FAInferKernel {
         uint32_t segN = AscendC::Std::min(qNBlockSize, groupSize);
         uint32_t segNum = CeilDiv(qNBlockSize, segN);
         uint32_t segRows = qSBlockSize * segN;
-        uint32_t segL1Stride = RoundUp(segRows, FaiKenel::BLOCK_SIZE) * embedRound;
+        uint32_t segL1Stride = RoundUp(segRows, FaiKenel::BLOCK_SIZE) * RoundUp(embed, FaiKenel::BLOCK_SIZE);
 
         uint32_t noSkipKvS = kvSeqlen;
         uint32_t kvSLoopNumTotal = 0;
@@ -1265,6 +1514,8 @@ class FAInferKernel {
     uint64_t qHeadStride;
     uint64_t oHeadStride;
     uint64_t kvHeadStrideK;
+    uint64_t kvPreprocessBatchStride;
+    bool compactTnd;
     uint64_t kvHeadStrideV;
     // Dense cache capacity; also the BNSD KV head-plane width S_alloc.
     uint64_t kvSeqlenAllocated;
@@ -1304,7 +1555,8 @@ template <typename InputDtypeQ = half, typename InputDtypeKv = half, typename In
 __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                                    GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
                                    GM_ADDR actualKvseqlen, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR alibiSlopes,
-                                   GM_ADDR kNew, GM_ADDR vNew, int64_t kvSeqlenAllocated)
+                                   GM_ADDR kNew, GM_ADDR vNew, int64_t kvSeqlenAllocated, GM_ADDR kvPreprocessDevice,
+                                   uint32_t kvPreprocessRows, uint32_t kvSourceRows)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
 
@@ -1365,6 +1617,10 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
     FAIKernelParams params{q,   k,         v,      mask,        blockTables, actualQseqlen, actualKvseqlen,   o,
                            lse, workspace, tiling, alibiSlopes, kNew,        vNew,          kvSeqlenAllocated};
+    // For KV preprocessing.
+    params.kvPreprocessDevice = kvPreprocessDevice;
+    params.kvPreprocessRows = kvPreprocessRows;
+    params.kvSourceRows = kvSourceRows;
     // AICPU metadata can select FlashDecode on device; dispatch once before entering the specialized kernel.
     if constexpr (PagedCacheFlag) {
         if (reinterpret_cast<__gm__ FAInferTilingData*>(tiling)->flashDecodeFlag != 0U) {

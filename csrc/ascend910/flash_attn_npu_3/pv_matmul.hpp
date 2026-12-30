@@ -14,6 +14,7 @@
 #define CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 
 #include "catlass/catlass.hpp"
+#include "fwd_resource.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
@@ -93,6 +94,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     {
         pageStride = stride;
     }
+
+    bool packedKv = false;
 
     template <class Resource>
     __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
@@ -265,8 +268,12 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         } else {
             getBlockShape(actualShape, stackSeqTile);
             getKVOffset(gBOffset, nIdx, strideKV);
-            auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), actualShape.n()));
-            copyGmToL1B(l1BTensor[0], gB[gBOffset], layoutBInL1, layoutBTile);
+            if (packedKv) {
+                fa_pack::LoadTile<fa_pack::V_ROWS>(l1BTensor[0], gB[gBOffset], embed, stackSeqTile);
+            } else {
+                auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), embed));
+                copyGmToL1B(l1BTensor[0], gB[gBOffset], layoutBInL1, layoutBTile);
+            }
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);

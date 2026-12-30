@@ -55,6 +55,11 @@ struct FwdLaunchArgs {
     uint8_t* kvSeqDevice;
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
+
+    // For KV preprocessing.
+    uint8_t* kvPreprocessDevice = nullptr;
+    uint32_t kvPreprocessRows = 0; // NZ pitch per sequence, in tokens
+    uint32_t kvSourceRows = 0;     // Dense length, total TND rows or page size
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

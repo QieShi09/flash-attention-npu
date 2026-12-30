@@ -14,6 +14,9 @@
 #define KERNEL_COMMON
 
 #include "fused_task.h"
+#ifndef __CCE__
+#include <algorithm>
+#endif
 
 namespace KernelCommon {
 constexpr uint32_t QK_READY_ID = 1;
@@ -32,6 +35,96 @@ constexpr uint32_t NUM_32 = 32;
 constexpr uint32_t NUM_128 = 128;
 constexpr uint32_t NUM_256 = 256;
 constexpr int64_t WINDOW_SIZE_INT_MAX = 2147483647;
+
+// For KV preprocessing
+constexpr uint32_t NZ_DIM_ALIGNMENT = 16;
+constexpr uint32_t KV_PREPROCESS_ROWS = 64;
+
+// Start row of sequence i in compact TND NZ storage. Each preceding sequence needs at most T - 1 padding rows.
+// offset(i) = align_down(prefix[i] + i * (T - 1), T), where T = MAX_KV_STACK_LEN.
+__aicore__ inline uint64_t TndNzOffset(uint64_t prefix, uint64_t batchIndex)
+{
+    return (prefix + batchIndex * (MAX_KV_STACK_LEN - 1)) / MAX_KV_STACK_LEN * MAX_KV_STACK_LEN;
+}
+
+// Rows per KV head. Choose one layout for the entire batch so packing and attention use the same offsets.
+// fixed = batches * rows. For TND, use min(fixed, offset(batches)) with prefix[batches] = sourceRows.
+__aicore__ inline uint64_t NzRowsPerHead(uint64_t batches, uint64_t rows, uint64_t sourceRows, bool tnd)
+{
+    const uint64_t fixed = batches * rows;
+    const uint64_t bound = TndNzOffset(sourceRows, batches);
+    return tnd && bound < fixed ? bound : fixed;
+}
+
+#ifndef __CCE__
+// Count visible KV rows across complete Q tiles. Each TND sequence has its own causal diagonal.
+inline int64_t VisibleRows(int64_t q, int64_t k, bool causal)
+{
+    constexpr int64_t qRows = Q_TILE_CEIL;
+    const int64_t tiles = q / qRows;
+    if (!causal) {
+        return tiles * k;
+    }
+    const int64_t last = k - q % qRows;
+    if (last <= 0) {
+        return 0;
+    }
+    const int64_t nonempty = (last + qRows - 1) / qRows;
+    const int64_t count = tiles < nonempty ? tiles : nonempty;
+    return count * (last - (count - 1) * (qRows / 2));
+}
+
+// Check whether KV tile reuse meets the required threshold.
+// visible * group + k / 2 >= minimum * k
+inline bool ReuseAtLeast(int64_t visible, int64_t k, int64_t group, int64_t minimum)
+{
+    return k > 0 && visible >= (minimum * k - k / 2 + group - 1) / group;
+}
+
+// Estimated KV scans per Q head = (lower bound + upper bound) / 2.
+inline double EstimateTndScans(int64_t totalQ, int64_t totalK, int64_t batch, int64_t q, int64_t k, bool causal)
+{
+    if (q <= 0 || k <= 0 || totalQ <= 0 || totalK <= 0) {
+        return 0;
+    }
+    constexpr int64_t tile = Q_TILE_CEIL;
+    const int64_t minQ = std::max<int64_t>(0, totalQ - (batch - 1) * q);
+    const int64_t minK = std::max<int64_t>(0, totalK - (batch - 1) * k);
+    double lower = minQ / tile;
+    double upper = q / tile;
+    if (causal) {
+        // Within a fixed count of full Q tiles, a longer tail hides more KV rows.
+        const int64_t worstQ = std::min(q, minQ / tile * tile + tile - 1);
+        const int64_t bestQ = std::max(minQ, q / tile * tile);
+        lower = minK ? static_cast<double>(VisibleRows(worstQ, minK, true)) / minK : 0;
+        upper = static_cast<double>(VisibleRows(bestQ, k, true)) / k;
+    }
+    // Empty Q batches can remove at most k rows each from the active KV total.
+    const int64_t minActiveK = totalK - (batch - (totalQ + q - 1) / q) * k;
+    if (minActiveK > 0) {
+        upper = std::min(upper, static_cast<double>((totalQ / tile) * k) / minActiveK);
+    }
+    return (lower + upper) / 2;
+}
+
+// Minimum number of visible scans of one KV head. Zero keeps the original ND layout.
+inline uint32_t NzMinScans(int64_t dim, int64_t heads, int64_t k)
+{
+    if (dim % NZ_DIM_ALIGNMENT != 0) {
+        return 2;
+    }
+    if (dim != 256 && (dim != 128 || heads > 1)) {
+        return 16;
+    }
+    // When heads == 1 and dim is 128 or 256, require at least 128 MiB of K+V per batch and 256 scans.
+    return heads == 1 && 4 * k * dim >= (128LL << 20) ? 256 : 0;
+}
+#endif
+
+__aicore__ inline int64_t NzWidth(int64_t dim)
+{
+    return (dim + NZ_DIM_ALIGNMENT - 1) / NZ_DIM_ALIGNMENT * NZ_DIM_ALIGNMENT;
+}
 
 template <typename T>
 __aicore__ inline T AlignUp(T a, T b)
@@ -83,6 +176,11 @@ struct FAIKernelParams {
     GM_ADDR kNew;
     GM_ADDR vNew;
     int64_t kvSeqlenAllocated;
+
+    // For KV preprocessing.
+    GM_ADDR kvPreprocessDevice = nullptr;
+    uint32_t kvPreprocessRows = 0; // NZ pitch per sequence, in tokens
+    uint32_t kvSourceRows = 0;     // Dense length, total TND rows or page size
 
     __aicore__ inline FAIKernelParams() {}
 

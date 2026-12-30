@@ -23,7 +23,8 @@
                        SOFTCAP><<<launchBlockDim, nullptr, aclStream>>>(                                               \
         fftsAddr, qDevice, kDevice, vDevice, maskDevice, blockTableDevice, oDevice, softmaxLseDevice, qSeqDevice,      \
         kvSeqDevice, workspaceDevice, tilingDevice, runtimeDevice, a.blockTableStride, sequsedQDevice,                 \
-        sequsedKVDevice, kvSeqlenAllocated, sinkDevice, qvDevice)
+        sequsedKVDevice, kvSeqlenAllocated, sinkDevice, qvDevice, a.packSource.key, a.packSource.value,                \
+        a.packSource.table, a.packSource.plan)
 
 #define FWD_BOOL_SWITCH(COND, CONST_NAME, ...)                                                                         \
     do {                                                                                                               \

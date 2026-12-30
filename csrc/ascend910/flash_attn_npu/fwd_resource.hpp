@@ -5,6 +5,7 @@
 
 #include "catlass/arch/arch.hpp"
 #include "kernel_operator.h"
+#include "kernel_common.hpp"
 
 namespace Catlass::Arch {
 
@@ -46,6 +47,16 @@ struct ForwardResource910 {
     }
 };
 
+// The source has a fixed NZ pitch even when L1 consumes a smaller slice.
+template <uint32_t TileRows, class T>
+__aicore__ inline void LoadKVNZTile(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t dim,
+                                    uint32_t rows)
+{
+    using KernelCommon::NZ_DIM_ALIGNMENT;
+    const auto blocks = static_cast<uint16_t>((dim + NZ_DIM_ALIGNMENT - 1) / NZ_DIM_ALIGNMENT);
+    const auto length = static_cast<uint16_t>((rows + NZ_DIM_ALIGNMENT - 1) / NZ_DIM_ALIGNMENT * NZ_DIM_ALIGNMENT);
+    AscendC::DataCopy(dst, src, AscendC::DataCopyParams{blocks, length, static_cast<uint16_t>(TileRows - length), 0});
+}
 } // namespace Catlass::Arch
 
 #endif // FLASH_ATTN_NPU_910_FWD_RESOURCE_HPP
