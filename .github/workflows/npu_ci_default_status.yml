@@ -12,10 +12,9 @@ name: NPU CI 默认状态
 
 on:
   pull_request_target:
-    types: [opened, reopened, ready_for_review, synchronize, edited]
+    types: [opened, reopened, ready_for_review, synchronize]
 
 permissions:
-  actions: write
   statuses: write
   pull-requests: write
 
@@ -26,11 +25,9 @@ concurrency:
 jobs:
   default_status:
     name: 手动验证
-    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     steps:
       - name: Set pending "未执行" status
-        if: github.event.action != 'edited'
         env:
           GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
@@ -63,7 +60,6 @@ jobs:
             -f target_url="$run_url" >/dev/null
 
       - name: Bot comment with trigger hint
-        if: github.event.action != 'edited'
         env:
           GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
@@ -93,21 +89,3 @@ jobs:
           else
             gh api --method POST "repos/$repo/issues/$pr_number/comments" -f body="$body" >/dev/null
           fi
-
-      - name: Dispatch trusted PR review
-        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event.pull_request.number != 19 }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          # A delayed dispatch could otherwise cancel the review for a newer push.
-          current="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
-          if [[ "$current" != "$HEAD_SHA" ]]; then
-            echo "PR head changed, skipping stale dispatch"
-            exit 0
-          fi
-          gh api --method POST --silent "repos/$GITHUB_REPOSITORY/actions/workflows/pr-review.yml/dispatches" \
-            -f ref="$DEFAULT_BRANCH" -f "inputs[pr_number]=$PR_NUMBER" -f "inputs[head_sha]=$HEAD_SHA"
