@@ -11,6 +11,60 @@
 #define FA_TASK_INLINE inline
 #endif
 
+namespace fa_pack {
+// FP16/BF16 NZ tiles consumed by the normal (D <= 256) QK and PV loops.
+constexpr uint32_t C0 = 16;
+constexpr uint32_t PACK_ROWS = 64;
+constexpr uint32_t K_ROWS = 128;
+constexpr uint32_t V_ROWS = 512;
+
+// Count visible KV rows across complete Q tiles. Each TND sequence has its own causal diagonal.
+FA_TASK_INLINE int64_t VisibleRows(int64_t q, int64_t k, bool causal)
+{
+    constexpr int64_t qRows = 128;
+    const int64_t tiles = q / qRows;
+    if (!causal) {
+        return tiles * k;
+    }
+    const int64_t last = k - q % qRows;
+    if (last <= 0) {
+        return 0;
+    }
+    const int64_t nonempty = (last + qRows - 1) / qRows;
+    const int64_t count = tiles < nonempty ? tiles : nonempty;
+    return count * (last - (count - 1) * (qRows / 2));
+}
+
+// Compare visible * group + k / 2 >= minimum * k without overflowing.
+FA_TASK_INLINE bool ReuseAtLeast(int64_t visible, int64_t k, int64_t group, int64_t minimum)
+{
+    return k > 0 && visible >= (minimum * k - k / 2 + group - 1) / group;
+}
+
+inline bool EnoughScans(int64_t q, int64_t k, int64_t group, bool causal, int64_t minimum)
+{
+    return ReuseAtLeast(VisibleRows(q, k, causal), k, group, minimum);
+}
+
+// Minimum number of visible scans of one KV head. Zero keeps the original ND layout.
+inline uint32_t NzMinScans(int64_t dim, int64_t heads, int64_t k)
+{
+    if (dim % C0 != 0) {
+        return 2;
+    }
+    if (dim != 256 && (dim != 128 || heads > 1)) {
+        return 16;
+    }
+    // Both BF16 planes for a single batch and KV head.
+    return heads == 1 && 4 * k * dim >= (128LL << 20) ? 256 : 0;
+}
+
+inline int64_t NzWidth(int64_t dim)
+{
+    return (dim + C0 - 1) / C0 * C0;
+}
+} // namespace fa_pack
+
 namespace fa_fused {
 constexpr uint32_t Q_ROWS = 128;
 constexpr uint32_t SUB_CORE_ROWS = Q_ROWS / 2;

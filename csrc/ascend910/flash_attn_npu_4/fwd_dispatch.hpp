@@ -31,6 +31,29 @@
 #endif
 #include "kernel_common.hpp"
 
+namespace fa_pack {
+// rows is the packed sequence pitch in tokens, or zero for ND. srcRows is the dense length, total TND rows or page size.
+struct Plan {
+    uint32_t batch;
+    uint32_t rows;
+    uint32_t heads;
+    uint32_t dim;
+    uint32_t width;
+    uint32_t srcRows;
+    uint32_t pageStride;
+    uint32_t pages;
+    uint32_t minScans; // TND device-side threshold, zero for fixed-length inputs
+};
+
+// Passed through the host dispatch only. Kernel arguments remain typed GM addresses.
+struct FusedSource {
+    uint8_t* key = nullptr;
+    uint8_t* value = nullptr;
+    uint8_t* table = nullptr;
+    Plan plan{};
+};
+} // namespace fa_pack
+
 struct FwdLaunchArgs {
     uint32_t launchBlockDim;
     aclrtStream aclStream;
@@ -60,6 +83,7 @@ struct FwdLaunchArgs {
     uint8_t* sequsedKVDevice;
     uint8_t* sinkDevice; // nullptr disables learnable_sink
     uint8_t* qvDevice;
+    fa_pack::FusedSource packSource;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

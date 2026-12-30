@@ -89,6 +89,113 @@ AlibiSlopes set_params_alibi(const std::optional<at::Tensor>& alibi_slopes_, int
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+namespace fa_pack {
+// Keep the two packed KV planes alive through the asynchronous launch.
+struct Staged {
+    at::Tensor kv;
+    Plan plan{};
+
+    template <class Args>
+    void Bind(Args& args) const
+    {
+        if (!kv.defined()) {
+            return;
+        }
+        args.packSource.plan = plan;
+        // One buffer holds both NZ planes. Only the conversion reads the page table.
+        args.packSource.key = args.kDevice;
+        args.packSource.value = args.vDevice;
+        args.packSource.table = args.blockTableDevice;
+        args.kDevice = static_cast<uint8_t*>(kv.data_ptr());
+        args.vDevice = args.kDevice + kv.nbytes() / 2;
+        args.paged_KV = false;
+        args.blockTableDevice = nullptr;
+    }
+};
+
+// For TND, q and k are upper bounds for allocating the optional buffer.
+// The device checks reuse across the actual sequences before packing.
+inline Staged Prepare(const at::Tensor& query, const at::Tensor& key, const at::Tensor& value, int64_t batch, int64_t k,
+                      int64_t q, int64_t qHeads, bool causal, const at::Tensor& table = {}, const at::Tensor& cuKv = {})
+{
+    const bool tnd = cuKv.defined();
+    const auto dtype = key.scalar_type();
+    if (key.dim() != (tnd ? 3 : 4) || (dtype != at::kBFloat16 && dtype != at::kHalf) || value.scalar_type() != dtype ||
+        !key.is_contiguous() || !value.is_contiguous() || key.sizes() != value.sizes() || batch <= 0 ||
+        batch > INT32_MAX || k <= 0 || k > INT32_MAX || q <= 0 || q > INT32_MAX || qHeads <= 0 || qHeads > INT32_MAX) {
+        return {};
+    }
+    if (tnd &&
+        (table.defined() || cuKv.numel() != batch + 1 || !cuKv.is_contiguous() || cuKv.scalar_type() != at::kInt ||
+         cuKv.device() != key.device() || key.size(0) > INT32_MAX || query.dim() != 3 || query.size(0) > INT32_MAX)) {
+        return {};
+    }
+    const int64_t heads = key.size(-2), dim = key.size(-1);
+    if (heads <= 0 || heads > 256 || qHeads % heads || dim <= 0 || dim > 256 ||
+        (!tnd && !table.defined() && (key.size(0) != batch || key.size(1) != k))) {
+        return {};
+    }
+    uint32_t minScans = NzMinScans(dim, heads, k);
+    if (minScans == 0) {
+        return {};
+    }
+    const int64_t width = NzWidth(dim);
+    const int64_t rows = (k + V_ROWS - 1) / V_ROWS * V_ROWS;
+    const int64_t bytesPerBatch = 4 * heads * rows * width;
+    if (batch > (4LL << 30) / bytesPerBatch) {
+        return {};
+    }
+    // Only dense inference can use the lower threshold within the smaller memory budget.
+    if (minScans < 16) {
+        const bool dense = query.defined() &&
+                           (tnd || (query.dim() == 4 && query.size(0) == batch && query.size(1) == q)) &&
+                           query.size(-2) == qHeads && query.size(-1) == dim && query.is_contiguous() &&
+                           query.scalar_type() == key.scalar_type() && !query.requires_grad() && !key.requires_grad() &&
+                           !value.requires_grad();
+        if (!dense || batch > (1280LL << 20) / bytesPerBatch) {
+            minScans = 16;
+        }
+    }
+    if (!EnoughScans(q, k, qHeads / heads, causal, minScans)) {
+        return {};
+    }
+    Staged staged;
+    try {
+        staged.kv = at::empty({2, heads, batch, rows, width}, key.options());
+        staged.plan = {static_cast<uint32_t>(batch),
+                       static_cast<uint32_t>(rows),
+                       static_cast<uint32_t>(heads),
+                       static_cast<uint32_t>(dim),
+                       static_cast<uint32_t>(width),
+                       static_cast<uint32_t>(key.size(tnd ? 0 : 1)),
+                       table.defined() ? static_cast<uint32_t>(table.size(1)) : 0U,
+                       table.defined() ? static_cast<uint32_t>(key.size(0)) : 0U,
+                       tnd ? minScans : 0U};
+    } catch (const c10::OutOfMemoryError&) {
+        return {};
+    }
+    return staged;
+}
+
+inline Staged PrepareCache(const at::Tensor& key, const at::Tensor& value, const at::Tensor& table, int64_t batch,
+                           int64_t k, int64_t q, int64_t heads, bool causal, const int32_t* lengths)
+{
+    if (key.dim() != 4 || q < 1024 || k < 2048 || k % V_ROWS != 0 || batch <= 0 || !lengths ||
+        !std::all_of(lengths, lengths + batch, [k](int32_t length) { return length == k; })) {
+        return {};
+    }
+    if (table.defined()) {
+        const int64_t page = key.size(1);
+        if (page <= 0 || page % PACK_ROWS != 0 || k % page != 0 || key.numel() > UINT32_MAX || table.dim() != 2 ||
+            table.size(0) != batch || table.size(1) < k / page || table.scalar_type() != at::kInt ||
+            table.device() != key.device() || !table.is_contiguous() || table.numel() > INT32_MAX) {
+            return {};
+        }
+    }
+    return Prepare({}, key, value, batch, k, q, heads, causal, table);
+}
+} // namespace fa_pack
+
 // Host-side implementation of the torch-free OpCommand bridge declared in
 // the kernel-side dispatch headers; the v2 backward / varlen dispatch TUs
 // (ASC) call it.
@@ -331,6 +438,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     uint32_t launchBlockDim = blockDim;
     at::Tensor seqlens_k, block_table, out;
+    fa_pack::Staged staged;
     at::Tensor k, v, rotary_cos, rotary_sin, cache_batch_idx, alibi_slopes;
     at::Tensor workspace_tensor;
     at::Tensor mask_gpu_tensor;
@@ -658,7 +766,6 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         tiling_cpu_ptr->set_mm2OutSize(mm2OutSize);
         tiling_cpu_ptr->set_UpdateSize(UpdateSize);
         tiling_cpu_ptr->set_workSpaceSize(workSpaceSize);
-
         if (is_local) {
             tiling_cpu_ptr->set_windowSizeLeft(window_size_left);
             tiling_cpu_ptr->set_windowSizeRight(window_size_right);
@@ -672,6 +779,11 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         }
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
+        if (!is_bnsd && !appendKV && !is_local && !has_softcap && !alibi_slopes_ && !cache_batch_idx_ &&
+            !flashDecodeFlag && num_splits <= 1 && seqlen_q >= 1024) {
+            staged = fa_pack::PrepareCache(kcache, vcache, block_table, batch_size, max_kv_seqlen, seqlen_q, num_heads,
+                                           is_causal, seqlens_k_cpu);
+        }
     }
 
     uint64_t fftsAddr{0};
@@ -718,6 +830,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    staged.Bind(fwd_args);
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd_kvcache",
                            FA_DFX_IN({"q", q}, {"k_cache", kcache}, {"v_cache", vcache}, mask_gpu_tensor,
@@ -730,7 +843,10 @@ std::vector<at::Tensor> mha_fwd_kvcache(
                                         {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
                                         {"softmax_scale", softmax_scale}, {"softcap", softcap},
                                         {"num_splits", fa_profile::When(paged_KV, num_splits)})},
-                          [fwd_args] { launch_fwd(fwd_args); });
+                          [fwd_args, staged] {
+                              (void)staged;
+                              launch_fwd(fwd_args);
+                          });
     return {out, softmaxlse};
 }
 
@@ -789,6 +905,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     TORCH_CHECK(head_size >= 1 && head_size <= 256, "FlashAttention only supports head dimension in [1, 256]");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
+    fa_pack::Staged staged;
     bool is_local = false;
     NormalizeAttentionWindow(is_causal, seqlen_q, seqlen_k, window_size_left, window_size_right, is_causal, is_local);
 
@@ -959,6 +1076,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.data_ptr()));
+        if (!is_bnsd && !is_local && !has_dropout && !has_softcap && !alibi_slopes_) {
+            staged = fa_pack::Prepare(q, k, v, batch_size, seqlen_k, seqlen_q, num_heads, is_causal);
+        }
     }
 
     // device ptrs
@@ -1001,6 +1121,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    staged.Bind(fwd_args);
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd",
                            FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"alibi_slopes", alibi_slopes_},
@@ -1010,7 +1131,10 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
                                         {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
                                         {"softmax_scale", softmax_scale}, {"softcap", softcap},
                                         {"dropout_p", p_dropout}, {"return_attn_probs", return_softmax})},
-                          [fwd_args] { launch_fwd(fwd_args); });
+                          [fwd_args, staged] {
+                              (void)staged;
+                              launch_fwd(fwd_args);
+                          });
 
     return {out, softmaxlse, p, rng_state};
 }
@@ -1373,6 +1497,13 @@ std::vector<at::Tensor> mha_varlen_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fa_pack::Staged staged;
+    if (!paged_KV && !has_dropout && !is_local && !has_softcap && !alibi_slopes_ && !return_softmax &&
+        cu_seqlens_q.scalar_type() == at::kInt && cu_seqlens_q.is_contiguous() && cu_seqlens_q.device() == q.device()) {
+        staged =
+            fa_pack::Prepare(q, k, v, batch_size, max_seqlen_k, max_seqlen_q, num_heads, is_causal, {}, cu_seqlens_k);
+    }
+    staged.Bind(fwd_args);
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
         {"910/FA2/varlen_fwd",
@@ -1386,7 +1517,10 @@ std::vector<at::Tensor> mha_varlen_fwd(
              {"causal", is_causal}, {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
              {"softmax_scale", softmax_scale}, {"softcap", softcap}, {"dropout_p", p_dropout},
              {"return_attn_probs", return_softmax}, {"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k})},
-        [fwd_args] { launch_fwd(fwd_args); });
+        [fwd_args, staged] {
+            (void)staged;
+            launch_fwd(fwd_args);
+        });
 
     if constexpr (SaveDropoutMask) {
         return {out, softmaxlse, p, rng_state, drop_mask_npu_tensor};

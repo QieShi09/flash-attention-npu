@@ -14,6 +14,7 @@
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "fwd_resource.hpp"
+#include "fwd_dispatch.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "online_softmax.hpp"
@@ -32,6 +33,228 @@
 #include "kernel_common.hpp"
 #include "kernel_operator.h"
 #include "tilingdata.h"
+
+namespace fa_pack {
+// Every core checks the same active prefix of each read-only page-table row.
+// This gives a uniform decision before the MIX barrier, including idle cores.
+__aicore__ inline bool ValidPages(const AscendC::GlobalTensor<int32_t>& index, const Plan& plan)
+{
+    const uint32_t active = plan.rows / plan.srcRows;
+    for (uint32_t batch = 0; batch < plan.batch; ++batch) {
+        for (uint32_t col = 0; col < active; ++col) {
+            if (static_cast<uint32_t>(index.GetValue(batch * plan.pageStride + col)) >= plan.pages) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Signal an invalid mapping deterministically without a host sync or a device trap.
+// 0x7fc07fc0 encodes a float NaN or two NaNs in either FP16 or BF16.
+template <class Resource>
+__aicore__ inline void InvalidOutputs(Resource& resource, GM_ADDR output, GM_ADDR lse, uint64_t rows, uint32_t dim)
+{
+#ifdef __DAV_C220_VEC__
+    using namespace AscendC;
+    constexpr uint32_t chunk = 1024;
+    auto fill = resource.ubBuf.template GetBufferByByte<uint32_t>(0);
+    Duplicate(fill, 0x7fc07fc0U, chunk);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    for (uint32_t plane = 0; plane < 2; ++plane) {
+        GlobalTensor<uint32_t> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(plane ? lse : output));
+        const uint64_t words = plane ? rows : rows * dim / 2;
+        for (uint64_t i = GetBlockIdx() * chunk; i < words; i += 2U * GetBlockNum() * chunk) {
+            // A partial Q tile can leave fewer than 32 bytes in either plane.
+            const uint32_t count = static_cast<uint32_t>(words - i < chunk ? words - i : chunk);
+            DataCopyPad(dst[i], fill, DataCopyExtParams(1, count * sizeof(uint32_t), 0, 0, 0));
+        }
+    }
+#endif
+}
+
+// FP16/BF16 BSND or TND. Packed sequences start on tile boundaries. Pages span full strips.
+// The two engines produce the same [H, tile, D/C0, tileRows, C0] bytes.
+// Each 64-row strip owns disjoint C0 blocks even within a shared tile.
+template <class Resource>
+__aicore__ __attribute__((noinline)) bool
+PackBeforeAttention(Resource& resource, GM_ADDR rawK, GM_ADDR rawV, GM_ADDR packedK, GM_ADDR packedV, GM_ADDR indices,
+                    const Plan& plan, GM_ADDR output, GM_ADDR lse, uint32_t qRows, uint32_t qHeads, GM_ADDR cuKv,
+                    GM_ADDR cuQ, GM_ADDR usedKv, GM_ADDR usedQ, bool causal)
+{
+    using namespace AscendC;
+    constexpr uint32_t rows = PACK_ROWS;
+    static_assert(K_ROWS % rows == 0 && V_ROWS % rows == 0);
+    const uint32_t tokens = plan.batch * plan.rows;
+    const uint32_t tasks = tokens / rows * plan.heads * 2U;
+    const uint32_t cores = GetBlockNum();
+    // Nd2NzParams::srcDValue is 16-bit. On wider source pitches the
+    // two AIV lanes take all strips and the AIC still joins the barrier.
+    const uint32_t pitch = plan.heads * plan.dim;
+    // cu_seqlens gives storage offsets. seqused limits the active prefix and
+    // can be smaller than the slot, even for uniform storage.
+    GlobalTensor<int32_t> prefix, qPrefix, kvLengths, qLengths;
+    bool remap = !plan.pageStride && plan.srcRows != plan.rows;
+    if (cuKv) {
+        prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(cuKv));
+        qPrefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(cuQ));
+        kvLengths.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(usedKv));
+        qLengths.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(usedQ));
+        uint32_t start = prefix.GetValue(0);
+        uint32_t qStart = qPrefix.GetValue(0);
+        if (start != 0 || qStart != 0) {
+            return false;
+        }
+        remap = false;
+        int64_t visible = 0, active = 0;
+        // Every core must make the same decision before the MIX barrier.
+        for (uint32_t b = 0; b < plan.batch; ++b) {
+            const uint32_t end = prefix.GetValue(b + 1);
+            const uint32_t qEnd = qPrefix.GetValue(b + 1);
+            const uint32_t k = usedKv ? kvLengths.GetValue(b) : end - start;
+            const uint32_t q = usedQ ? qLengths.GetValue(b) : qEnd - qStart;
+            if (end < start || end > plan.srcRows || qEnd < qStart || qEnd > INT32_MAX || k > end - start ||
+                q > qEnd - qStart || k > plan.rows) {
+                return false;
+            }
+            remap |= start != b * plan.rows || k != plan.rows || q == 0;
+            if (q && k) {
+                active += k;
+                visible += VisibleRows(q, k, causal);
+            }
+            start = end;
+            qStart = qEnd;
+        }
+        if (!ReuseAtLeast(visible, active, qHeads / plan.heads, plan.minScans)) {
+            return false;
+        }
+    }
+    const uint32_t cubeWorkers = pitch <= UINT16_MAX ? cores : 0U;
+    const uint32_t workers = cubeWorkers + 2U * cores;
+    GlobalTensor<int32_t> index;
+    if (plan.pageStride) {
+        index.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indices));
+        if (!ValidPages(index, plan)) {
+            InvalidOutputs(resource, output, lse, static_cast<uint64_t>(plan.batch) * qRows * qHeads, plan.dim);
+            SyncAll<false>();
+            return false;
+        }
+    }
+    const uint32_t bytes = rows * plan.width * sizeof(uint16_t);
+    const uint16_t columns = static_cast<uint16_t>(plan.width / C0);
+    GlobalTensor<uint16_t> srcK, srcV, dstK, dstV;
+    srcK.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(rawK));
+    srcV.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(rawV));
+    dstK.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(packedK));
+    dstV.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(packedV));
+
+#ifdef __DAV_C220_CUBE__
+    const uint32_t worker = cubeWorkers ? GetBlockIdx() : tasks;
+    Nd2NzParams load{};
+    load.ndNum = 1;
+    load.nValue = rows;
+    load.dValue = plan.dim;
+    load.srcDValue = pitch;
+    load.dstNzC0Stride = rows;
+    load.dstNzNStride = 1;
+#else
+    // In a 1:2 MIX launch AIV block IDs are already flattened.
+    const uint32_t worker = cubeWorkers + GetBlockIdx();
+    DataCopyExtParams load{rows, plan.dim * 2U, (pitch - plan.dim) * 2U, 0, 0};
+    const DataCopyPadExtParams<uint16_t> zero{true, 0, static_cast<uint8_t>(plan.width - plan.dim), 0};
+    const CopyRepeatParams reorder{rows, 1, 1, columns};
+#endif
+    // Release each slot only after its GM write. Drain both flags before
+    // the attention prologue reuses the same events and local memory.
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    uint32_t slot = 0;
+    for (uint32_t task = worker; task < tasks; task += workers) {
+        const bool isV = (task & 1U) != 0;
+        const uint32_t head = (task / 2U) % plan.heads;
+        const uint32_t strip = (task / 2U / plan.heads) * rows;
+        // Traverse backwards so the first tiles are written last.
+        const uint32_t token = tokens - rows - strip;
+        uint32_t srcToken = token;
+        if (plan.pageStride != 0) {
+            const uint32_t batch = token / plan.rows;
+            const uint32_t row = token % plan.rows;
+            const uint32_t page = static_cast<uint32_t>(index.GetValue(batch * plan.pageStride + row / plan.srcRows));
+            srcToken = page * plan.srcRows + row % plan.srcRows;
+        } else if (remap) {
+            const uint32_t batch = token / plan.rows;
+            const uint32_t row = token % plan.rows;
+            const uint32_t start = cuKv ? prefix.GetValue(batch) : batch * plan.srcRows;
+            uint32_t length = plan.srcRows;
+            if (cuKv) {
+                if (usedQ ? qLengths.GetValue(batch) == 0 : qPrefix.GetValue(batch) == qPrefix.GetValue(batch + 1)) {
+                    continue;
+                }
+                length = usedKv ? kvLengths.GetValue(batch) : prefix.GetValue(batch + 1) - start;
+            }
+            if (row >= length) {
+                continue;
+            }
+            srcToken = start + row;
+            const uint32_t left = length - row;
+            const uint16_t validRows = static_cast<uint16_t>(left < rows ? left : rows);
+#ifdef __DAV_C220_CUBE__
+            load.nValue = validRows;
+#else
+            load.blockCount = validRows;
+#endif
+        }
+        const uint32_t tile = isV ? V_ROWS : K_ROWS;
+        const uint64_t src = (static_cast<uint64_t>(srcToken) * plan.heads + head) * plan.dim;
+        const uint64_t dst =
+            (static_cast<uint64_t>(head) * tokens + token / tile * tile) * plan.width + token % tile * C0;
+        const auto event = static_cast<event_t>(slot);
+        WaitFlag<HardEvent::MTE3_MTE2>(event);
+#ifdef __DAV_C220_CUBE__
+        auto out = resource.l1Buf.template GetBufferByByte<uint16_t>(slot * bytes);
+        DataCopy(out, (isV ? srcV : srcK)[src], load);
+        if (load.nValue < rows) {
+            // The consumer rounds its row count to C0. Clear the suffix of each NZ column in L1.
+            InitConstValue(out[load.nValue * C0],
+                           InitConstValueParams<uint16_t>(columns, rows - load.nValue, load.nValue, 0));
+        }
+        SetFlag<HardEvent::MTE2_MTE3>(event);
+        WaitFlag<HardEvent::MTE2_MTE3>(event);
+#else
+        auto in = resource.ubBuf.template GetBufferByByte<uint16_t>(slot * bytes);
+        auto out = resource.ubBuf.template GetBufferByByte<uint16_t>((slot + 2U) * bytes);
+        DataCopyPad(in, (isV ? srcV : srcK)[src], load, zero);
+        SetFlag<HardEvent::MTE2_V>(event);
+        WaitFlag<HardEvent::MTE2_V>(event);
+        if (load.blockCount < rows) {
+            Duplicate(in[load.blockCount * plan.width], static_cast<uint16_t>(0),
+                      (rows - load.blockCount) * plan.width);
+            PipeBarrier<PIPE_V>();
+        }
+        for (uint32_t col = 0; col < plan.width; col += 128U) {
+            const uint64_t valid = plan.width - col < 128U ? plan.width - col : 128U;
+            Copy<uint16_t>(out[col * rows], in[col], valid, static_cast<uint8_t>(rows), reorder);
+        }
+        SetFlag<HardEvent::V_MTE3>(event);
+        WaitFlag<HardEvent::V_MTE3>(event);
+#endif
+        DataCopy((isV ? dstV : dstK)[dst], out, DataCopyParams{columns, rows, 0, static_cast<uint16_t>(tile - rows)});
+        SetFlag<HardEvent::MTE3_MTE2>(event);
+        slot ^= 1U;
+    }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    // Every AIC and AIV participates, including workers with no strips.
+#ifdef __DAV_C220_VEC__
+    SetVectorMask<int8_t>(~uint64_t{0}, ~uint64_t{0});
+#endif
+    SyncAll<false>();
+    return true;
+}
+} // namespace fa_pack
+
 using namespace Catlass;
 using namespace KernelCommon;
 
@@ -159,7 +382,8 @@ class FAInferKernel {
 
     __aicore__ inline FAInferKernel() {}
 
-    __aicore__ inline void operator()(FAIKernelParams const& params)
+    __aicore__ inline void operator()(FAIKernelParams const& params, GM_ADDR rawK, GM_ADDR rawV, GM_ADDR pageTable,
+                                      const fa_pack::Plan& packPlan)
     {
         hasSeqUsedQ = params.seqUsedQ != nullptr;
         hasSeqUsedKv = params.seqUsedKv != nullptr;
@@ -203,16 +427,40 @@ class FAInferKernel {
         gQ.SetGlobalBuffer((__gm__ ElementQ*)params.q);
         AscendC::GlobalTensor<ElementQ> gQv;
         gQv.SetGlobalBuffer((__gm__ ElementQ*)params.qv);
+        packedKvBatchStride = static_cast<uint64_t>(packPlan.rows) * packPlan.width;
+        GM_ADDR inputK = params.k;
+        GM_ADDR inputV = params.v;
+        if constexpr (INPUT_LAYOUT != FaiKenel::inputLayout::BNSD && !PAGED_CACHE_FLAG) {
+            // All launched cores, including those with no Q tiles, must join the barrier.
+            GM_ADDR cuKv = INPUT_LAYOUT == FaiKenel::inputLayout::TND ? params.actualKvseqlen : nullptr;
+            if (rawK != nullptr &&
+                !fa_pack::PackBeforeAttention(resource, rawK, rawV, params.k, params.v, pageTable, packPlan, params.o,
+                                              params.lse, fATilingData->maxQSeqlen, qHeads, cuKv, params.actualQseqlen,
+                                              params.seqUsedKv, params.seqUsedQ,
+                                              MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL)) {
+                if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
+                    // Insufficient reuse or slot capacity. Keep the original concatenated KV.
+                    inputK = rawK;
+                    inputV = rawV;
+                    packedKvBatchStride = 0;
+                } else {
+                    return;
+                }
+            }
+        }
+        const uint32_t vWidth = packedKvBatchStride ? packPlan.width : embedV;
         AscendC::GlobalTensor<ElementK> gK;
-        gK.SetGlobalBuffer((__gm__ ElementK*)params.k);
+        gK.SetGlobalBuffer((__gm__ ElementK*)inputK);
         AscendC::GlobalTensor<ElementK> gV;
-        gV.SetGlobalBuffer((__gm__ ElementK*)params.v);
+        gV.SetGlobalBuffer((__gm__ ElementK*)inputV);
         AscendC::GlobalTensor<int32_t> gBlockTable;
         gBlockTable.SetGlobalBuffer((__gm__ int32_t*)(params.blockTables));
         AscendC::GlobalTensor<int32_t> gActualQseqlen;
         gActualQseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualQseqlen);
         AscendC::GlobalTensor<int32_t> gActualKvseqlen;
         gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
+        blockMmadQK.packedKv = packedKvBatchStride != 0;
+        blockMmadPV.packedKv = packedKvBatchStride != 0;
         AscendC::GlobalTensor<int32_t> gSeqUsedQ;
         gSeqUsedQ.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedQ);
         AscendC::GlobalTensor<int32_t> gSeqUsedKv;
@@ -282,6 +530,11 @@ class FAInferKernel {
             kvHeadStrideK = PAGED_CACHE_FLAG ? params.tiling.keyHeadStride : static_cast<uint64_t>(embed);
             kvHeadStrideV = PAGED_CACHE_FLAG ? params.tiling.valueHeadStride : static_cast<uint64_t>(embedV);
         }
+        if (packedKvBatchStride != 0U) {
+            // Each KV head spans all sequences. Batch boundaries start on whole tiles.
+            strideK = strideV = vWidth;
+            kvHeadStrideK = kvHeadStrideV = packedKvBatchStride * batch;
+        }
         // Q/K/V are read with the input layout's strides (BNSD stays zero-copy), but
         // O is always addressed with BSND semantics so the returned tensor is a
         // contiguous (B, S, H, D) block regardless of the input layout. The head
@@ -332,7 +585,7 @@ class FAInferKernel {
             // Preserve the production <=256 layout.
             kDynNum = RoundUp(embed, NUM_128);
             kDynNum = kDynNum < NUM_256 ? NUM_256 : kDynNum;
-            uint32_t maxQKPL1Size = L1_MAX_SIZE - embedV * kvStackLen * sizeof(ElementV);
+            uint32_t maxQKPL1Size = L1_MAX_SIZE - vWidth * kvStackLen * sizeof(ElementV);
             uint32_t maxQL1Size = Q_TILE_CEIL * kDynNum * sizeof(ElementQ);
             uint32_t maxNDynNum =
                 ((maxQKPL1Size - maxQL1Size) / kDynNum / sizeof(ElementV) / DOUBLE_BUFFER) / NUM_32 * NUM_32;
@@ -342,7 +595,7 @@ class FAInferKernel {
             kPVDynNum = nDynNum * kDynNum / BlockMmadPV::L1TileShape::M;
             vL1Stages = 1U;
             vSegLen = kvStackLen;
-            vSliceWidth = embedV;
+            vSliceWidth = vWidth;
         } else if (mlaDecodePerf) {
             const uint32_t qNBlockTile = GetQNBlockTile(maxQSeqlen, groupSize, true);
             qL1Rows = RoundUp(qNBlockTile * maxQSeqlen, FaiKenel::BLOCK_SIZE);
@@ -793,8 +1046,12 @@ class FAInferKernel {
                 kBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideK;
                 vBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideV;
             } else {
-                kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-                vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+                if (packedKvBatchStride) {
+                    kBOffset = vBOffset = static_cast<uint64_t>(BIdx) * packedKvBatchStride;
+                } else {
+                    kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
+                    vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+                }
             }
         } else {
             blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
@@ -885,7 +1142,7 @@ class FAInferKernel {
         uint32_t segN = AscendC::Std::min(qNBlockSize, groupSize);
         uint32_t segNum = CeilDiv(qNBlockSize, segN);
         uint32_t segRows = qSBlockSize * segN;
-        uint32_t segL1Stride = RoundUp(segRows, FaiKenel::BLOCK_SIZE) * embedRound;
+        uint32_t segL1Stride = RoundUp(segRows, FaiKenel::BLOCK_SIZE) * RoundUp(embed, FaiKenel::BLOCK_SIZE);
 
         uint32_t noSkipKvS = kvSeqlen;
         uint32_t kvSLoopNumTotal = 0;
@@ -1022,7 +1279,7 @@ class FAInferKernel {
         }
 
 #ifdef __DAV_C220_CUBE__
-        LayoutQ layoutQTemp(rowNum, embedQK);
+        LayoutQ layoutQTemp(rowNum, mlaAbsorbed ? embedQK : embed);
         LayoutK layoutKTemp(strideK, stackSeqTile);
         LayoutK layoutKLatent(strideV, stackSeqTile);
         LayoutV layoutVTemp(stackSeqTile, strideV);
@@ -1410,6 +1667,7 @@ class FAInferKernel {
     // MLA absorbed: rope K cache page stride; latent K uses value stride.
     uint64_t keyPageStride;
     uint64_t kvHeadStrideK;
+    uint64_t packedKvBatchStride;
     uint64_t kvHeadStrideV;
     uint32_t embedRound;
     uint32_t embedRoundV;
@@ -1440,8 +1698,8 @@ template <typename InputDtypeQ = half, typename InputDtypeKv = half, typename In
 __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                                    GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
                                    GM_ADDR actualKvseqlen, GM_ADDR workspace, FAInferTilingParams tiling, GM_ADDR kNew,
-                                   GM_ADDR vNew, GM_ADDR seqUsedQ = nullptr, GM_ADDR seqUsedKv = nullptr,
-                                   int64_t kvSeqlenAllocated = 0, GM_ADDR qv = nullptr)
+                                   GM_ADDR vNew, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, int64_t kvSeqlenAllocated,
+                                   GM_ADDR qv, GM_ADDR rawK, GM_ADDR rawV, GM_ADDR pageTable, fa_pack::Plan packPlan)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
 
@@ -1500,17 +1758,18 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
                            workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
     auto* fATilingData = reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr);
     const bool mlaDecodePerf = fATilingData->mlaDecodePerf != 0U;
-    const bool useFlashDecode = (fATilingData->flashDecodeFlag != 0U) && (PagedCacheFlag || mlaDecodePerf);
+    const bool useFlashDecode = (fATilingData->flashDecodeFlag != 0U) &&
+                                (PagedCacheFlag || mlaDecodePerf || inLayout == FaiKenel::inputLayout::BSND);
     if (useFlashDecode) {
         using FAInferKernelType = FAInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
                                                 PagedCacheFlag, true, maskCategory, inLayout, CombineScale>;
         FAInferKernelType flashAttnInfer;
-        flashAttnInfer(params);
+        flashAttnInfer(params, rawK, rawV, pageTable, packPlan);
         return;
     }
     using FAInferKernelType = FAInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
                                             PagedCacheFlag, false, maskCategory, inLayout, CombineScale>;
     FAInferKernelType flashAttnInfer;
-    flashAttnInfer(params);
+    flashAttnInfer(params, rawK, rawV, pageTable, packPlan);
 }
 } // namespace SplitFuse
