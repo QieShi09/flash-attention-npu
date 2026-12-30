@@ -3,7 +3,8 @@ name: Python version
 on:
   workflow_call:
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   version:
