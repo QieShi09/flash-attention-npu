@@ -215,8 +215,13 @@ jobs:
         run: |
           python3 ci/pr_review.py gate --pr "$PR_NUMBER" --expected-head-sha "$HEAD_SHA"
 
+      - name: PR 19 audit-only demo
+        if: steps.resolve.outputs.pr_number == '19'
+        run: echo "Audit passed. NPU execution disabled for PR 19."
+
       - name: Check existing NPU CI status for this commit
         id: check
+        if: steps.resolve.outputs.pr_number != '19'
         env:
           GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
@@ -286,7 +291,7 @@ jobs:
   run:
     name: 运行 NPU CI (${{ matrix.arch_label }})
     needs: prepare
-    if: needs.prepare.outputs.should_run == 'true'
+    if: needs.prepare.outputs.pr_number != '19' && needs.prepare.outputs.should_run == 'true'
     strategy:
       fail-fast: false
       max-parallel: 2

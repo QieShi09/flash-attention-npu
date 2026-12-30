@@ -360,13 +360,36 @@ class WorkflowTests(unittest.TestCase):
             context="Trusted PR Security Audit",
             description="Security audit allows the fixed snapshot.",
         )
-        with self.assertRaisesRegex(ValueError, "NPU CI"):
-            self.gate()
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "NPU CI"):
+                self.gate()
+        self.assertEqual(len(self.comments), 1)
+        self.assertEqual(review.card_incomplete_reason(self.card), "missing")
+        self.assertIn("/retry-review", self.card)
+        self.assertIn("/run-npu-ci", self.card)
         self.comment(author=2)
         self.permission = "maintain"
         self.assertEqual(self.invoke("prepare")["audit_required"], "true")
-        self.publish(report())
         self.assertEqual(self.invoke("prepare")["should_run"], "false")
+        self.publish(report())
+        self.assertEqual(len(self.comments), 1)
+        self.assertNotIn("/retry-review", self.card)
+        self.gate()
+        self.assertEqual(self.invoke("prepare")["should_run"], "false")
+
+    def test_missing_review_hint_preserves_discussions_and_current_results(self):
+        self.publish(report(finding()))
+        self.comments[0]["body"] = self.card.replace(HEAD, NEW_BASE)
+        self.statuses.clear()
+        with self.assertRaisesRegex(ValueError, "NPU CI"):
+            self.gate()
+        self.assertEqual(review.card_incomplete_reason(self.card), "missing")
+        self.assertIn(self.comments[1]["html_url"], self.card)
+        self.publish(report(security="deny"))
+        denied = self.card
+        with self.assertRaisesRegex(ValueError, "NPU CI"):
+            self.gate()
+        self.assertEqual(self.card, denied)
 
     def test_retry_only_when_automatic_approval_covers_a_different_diff(self):
         self.publish(report())

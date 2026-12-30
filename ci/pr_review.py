@@ -35,6 +35,10 @@ PUBLISH_FAILED = f"review=incomplete {RETRY_COMMAND}"
 AUDITED_PUBLISH_FAILED = f"audited=true {PUBLISH_FAILED}"
 API_ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError)
 INCOMPLETE_REASONS = {
+    "missing": (
+        "当前提交缺少新版审查记录，NPU CI 未启动。"
+        f"请 PR 作者或维护者评论 `{RETRY_COMMAND}` 补审，通过后重新评论 `/run-npu-ci`。"
+    ),
     "conflict": "当前 PR 与目标分支存在合并冲突，请解决冲突并推送，系统将自动重新审查。",
     "base_changed": "目标分支或公共祖先已变化，本次审查结果已失效。",
     "base_unknown": "无法确认目标分支更新后的审查范围。",
@@ -257,6 +261,8 @@ def can_retry(repo, pr, comment):
     marker = f"{CARD_MARKER}{head} -->\n"
     body = card["body"] if card and card["body"].startswith(marker) else ""
     reason = card_incomplete_reason(body)
+    if reason == "missing":
+        reason = None
     if reason == "conflict" and pr.get("mergeable") is not True:
         return False
     created = comment["created_at"]
@@ -1568,7 +1574,7 @@ def retained_discussions(card, cached_checks=""):
 
 def incomplete_review(repo, reason):
     message = INCOMPLETE_REASONS[reason]
-    if reason != "conflict":
+    if reason not in {"conflict", "missing"}:
         message += f"PR 作者或维护者可评论 `{RETRY_COMMAND}` 重试。"
     return (
         f"{INCOMPLETE_MARKER}{reason} -->\n"
@@ -1804,6 +1810,23 @@ def publish_audit(
         raise finding_error
 
 
+def show_missing_review(repo, number, head):
+    marker = f"{CARD_MARKER}{head} -->"
+    card = review_card(bot_comments(repo, number))
+    if card and card["body"].startswith(marker):
+        return
+    pr = reviewable_pr(repo, number)
+    if pr["head"]["sha"] != head or latest_audit(repo, number, head):
+        return
+    body = (
+        f"{marker}\n{INCOMPLETE_MARKER}missing -->\n"
+        f"### Review Summary · `{head[:8]}`\n\n"
+        f"⚠️ **INCOMPLETE** · [查看运行]({workflow_url(repo)})\n\n"
+        f"{INCOMPLETE_REASONS['missing']}{retained_discussions(card)}"
+    )
+    update_comment(repo, number, card, limit_card(body))
+
+
 def gate_main():
     """Check NPU CI admission or record a permission-checked /allow for the current head."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1826,6 +1849,15 @@ def gate_main():
         publish_audit(repo, args.pr, head, base, allowed_by=args.allow_by)
         return
     if not recorded_approval(repo, args.pr, head, base):
+        if not latest_audit(repo, args.pr, head):
+            try:
+                show_missing_review(repo, args.pr, head)
+            except API_ERRORS as exc:
+                print(f"Could not post the review hint: {exc}", file=sys.stderr)
+            raise ValueError(
+                "NPU CI requires a current security and copyright audit for this PR head. "
+                "The PR author or a maintainer can comment /retry-review to start one."
+            )
         raise ValueError(
             "NPU CI requires both checks to pass or a maintainer's /allow for this PR head"
         )
