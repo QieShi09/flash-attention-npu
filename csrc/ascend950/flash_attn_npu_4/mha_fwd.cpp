@@ -73,7 +73,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     const auto current_stream = c10_npu::getCurrentNPUStream();
     auto aclStream = current_stream.stream(false);
     const bool async_h2d = fa950_host::AsyncH2DEnabled();
-    const auto record_pinned_host = [&](const at::Tensor& host) {
+    const auto record_pinned_host = [&](const at::Tensor& host) -> bool {
         if (!async_h2d) {
             return false;
         }
