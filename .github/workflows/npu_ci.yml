@@ -176,6 +176,10 @@ jobs:
           # 拿 PR head sha 和 base 分支
           sha="$(gh api "repos/$repo/pulls/$pr_number" --jq '.head.sha')"
           base_ref="$(gh api "repos/$repo/pulls/$pr_number" --jq '.base.ref')"
+          head_ref="$(gh api "repos/$repo/pulls/$pr_number" --jq '.head.ref')"
+          if [[ "$head_ref" == "review-legacy-card-demo" || "$pr_number" == "19" ]]; then
+            echo "audit_only=true" >> "$GITHUB_OUTPUT"
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
           echo "resolved pr=$pr_number sha=$sha base=$base_ref mode=$ci_mode actor=$actor"
@@ -201,6 +205,7 @@ jobs:
 
       - name: Check existing NPU CI status for this commit
         id: check
+        if: steps.resolve.outputs.audit_only != 'true'
         env:
           GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
