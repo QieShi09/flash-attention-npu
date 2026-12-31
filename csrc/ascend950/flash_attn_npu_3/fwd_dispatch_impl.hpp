@@ -90,11 +90,8 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
                         constexpr bool IsPaged = kCanPage && Paged;
                         constexpr auto CacheModeV = IsPaged ? CacheMode::pagedCache : CacheMode::normalCache;
                         constexpr auto PageShapeV = IsPaged ? PageShape::BnBsND : PageShape::normalShape;
-                        // Only NO_MASK has an FAInferDn fast path: masked (causal /
-                        // SWA) workloads always use FAInfer. Because this condition
-                        // is a compile-time constant, if constexpr also prunes the
-                        // masked FAInferDn instantiations from this TU.
-                        constexpr bool kUseDnFastPath = (MaskCat == MaskCategory::NO_MASK) && IsDN;
+                        // DN applies the causal mask in registers. SWA needs the generic epilogue.
+                        constexpr bool kUseDnFastPath = IsDN && MaskCat != MaskCategory::MASK_SWA;
                         FWD_BOOL_SWITCH(a.has_softcap, HasSoftcap, {
                             if constexpr (kUseDnFastPath) {
                                 FWD_KERNEL_LAUNCH(FAInferDn, MaskCat, CacheModeV, PageShapeV, LseMode, HasSoftcap);

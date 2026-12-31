@@ -392,12 +392,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
 
         metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        // D512 masks are positional: neither metadata nor the host path needs
-        // the cached 2048x2048 triu matrix. Legacy dimensions keep it.
-        if (hasMask && quantMode == 0 && !d512_heads) {
-            mask_npu_tensor = MakeDeviceTriuMask();
-            maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
-        }
     } else {
         at::Tensor cu_seqlen_q_cpu;
         if (is_varlen_q) {
@@ -491,11 +485,16 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         const bool tiling_async = record_pinned_host(tiling_cpu);
         tiling_dev = tiling_cpu.to(at::Device(at::kPrivateUse1), at::kByte, /*non_blocking=*/tiling_async);
         tilingDevice = static_cast<uint8_t*>(tiling_dev.data_ptr());
+    }
 
-        if ((is_causal || is_local) && quantMode == 0 && !d512_heads) {
-            mask_npu_tensor = MakeDeviceTriuMask();
-            maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
-        }
+    // The DN tile carries a single KV head. Keep segmented tails and FlashDecode
+    // on the generic kernel. Metadata plans are resolved on device in FAInferDn.
+    const bool enableDN = !flashDecodeEnabled && !is_local && head_size_q <= 256 && head_size_v <= 256 &&
+                          !(is_causal && tilingData.fusedCrossGroup);
+    const bool needsTriu = is_local || (is_causal && (!enableDN || scheduler_metadata_.has_value()));
+    if (needsTriu && quantMode == 0 && !d512_heads) {
+        mask_npu_tensor = MakeDeviceTriuMask();
+        maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
     }
 
     // ============================================================
@@ -565,8 +564,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     auto seqUsedQDev = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     auto seqUsedKvDev = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     auto blockTableDev = paged_KV ? static_cast<uint8_t*>(page_table.data_ptr()) : nullptr;
-    const bool enableDN =
-        !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
 
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
     const float scale_value = is_softcap ? 2.0f * softmax_scale / softcap : softmax_scale;

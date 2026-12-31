@@ -71,12 +71,13 @@ struct Shape {
 };
 
 // Task walk order flags shared by host tiling, AICPU metadata and the AICore loop.
-//   bit0 S_MAJOR: S-major order (head inner), head-major otherwise
+//   bit0 S_MAJOR: Q tiles vary fastest, head tasks otherwise
 //   bit1 SNAKE:   causal walk from the heaviest Q tile down, with odd waves reversed
 //   bit2 CONTIGUOUS: dense unmasked prefill, per-core contiguous task ranges with heads fastest inside a range
 constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
 constexpr uint32_t TASK_ORDER_SNAKE = 2U;
 constexpr uint32_t TASK_ORDER_CONTIGUOUS = 4U;
+constexpr uint32_t TASK_ORDER_LOCAL = 8U; // causal DN, bound the simultaneous KV working set
 constexpr uint64_t TASK_ORDER_HEAD_MAJOR_MAX_KV_BYTES = 4ULL << 20;
 constexpr uint32_t TASK_ORDER_HEAD_MAJOR_MIN_Q_OVER_KV = 4U;
 
@@ -94,6 +95,21 @@ FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t maxQSeqlen,
         return 0U;
     }
     return TASK_ORDER_S_MAJOR | (maskType == 1U ? TASK_ORDER_SNAKE : 0U);
+}
+
+// As in FA4, keep a wave on a small group of KV heads when the full K+V
+// working set exceeds the L2 budget. This changes traversal, never the grid.
+FA950_TASK_INLINE uint32_t CausalDnOrder(uint32_t mode, uint32_t maxQ, uint32_t maxKv, uint32_t dim,
+                                        uint32_t kvHeads, uint32_t qTile, uint32_t cores, uint32_t batch)
+{
+    constexpr uint64_t kvBudget = 128ULL << 20;
+    if ((mode & TASK_ORDER_SNAKE) == 0U || cores <= 1U || kvHeads == 0U || qTile == 0U || maxQ <= qTile ||
+        cores % kvHeads == 0U || 4ULL * maxKv * dim * kvHeads * batch < kvBudget) {
+        return mode;
+    }
+    const uint32_t tiles = CeilDiv(maxQ, qTile);
+    const uint32_t width = (cores + tiles / 2U) / tiles;
+    return Min(cores, kvHeads) > (width ? width : 1U) ? mode | TASK_ORDER_LOCAL : mode;
 }
 
 FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t tile)
@@ -178,6 +194,20 @@ FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32
     if (tail) {
         headTask = index - s.fullTasks;
         qBlock = s.fullBlocks;
+    } else if ((orderMode & TASK_ORDER_LOCAL) != 0U && s.fullBlocks > 1U && cores > 1U &&
+               s.fullTasks >= cores) {
+        // Mirror complete odd waves as in SNAKE, then walk Q descending inside
+        // each head group. The last group can be narrower than a full group.
+        const uint32_t wave = index / cores;
+        const bool mirror = (wave & 1U) != 0U && (wave + 1U) * cores <= s.fullTasks;
+        const uint32_t p = mirror ? wave * cores + (cores - 1U - index % cores) : index;
+        const uint32_t rounded = (cores + s.fullBlocks / 2U) / s.fullBlocks;
+        const uint32_t width = Min(s.fullHeadTasks, rounded ? rounded : 1U);
+        const uint32_t first = p / (s.fullBlocks * width) * width;
+        const uint32_t active = Min(width, s.fullHeadTasks - first);
+        const uint32_t offset = p - first * s.fullBlocks;
+        qBlock = s.fullBlocks - 1U - offset / active;
+        headTask = first + offset % active;
     } else if ((orderMode & TASK_ORDER_SNAKE) != 0U && cores > 1U && s.fullBlocks > 1U) {
         // Causal tasks cost one extra KV tile per Q-tile step, so walk Q tiles from the
         // heaviest down and reverse the lane order on odd waves. Every core gets one task

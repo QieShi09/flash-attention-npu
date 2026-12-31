@@ -373,6 +373,12 @@ class FAIKernel950 {
         // the task loop only decodes indexes instead of recomputing the tile
         // rules on every core and every task.
         const uint32_t batchCount = faiTilingData->batch;
+        if constexpr (IsDN && maskCategory == MaskCategory::MASK_CAUSAL) {
+            // Use the same launch parameters for host and asynchronous metadata plans.
+            taskOrderMode_ = fa950_task::CausalDnOrder(taskOrderMode_, faiTilingData->maxQSeqlen,
+                                                      faiTilingData->maxKvSeqlen, embed_, kvHeads_, qBaseTile_,
+                                                      coreNum, batchCount);
+        }
         // Short-KV (single KV tile per task) MHA: merging distinct KV heads is
         // what pays off there, so allow cross-group fusion even for group == 1.
         // Must match host tiling / AICPU metadata exactly (task count contract).
@@ -590,7 +596,7 @@ class FAIKernel950 {
             const int32_t qSTileStart = static_cast<int32_t>(qSTileIdx * qBaseTile_);
             if constexpr (maskCategory == MaskCategory::MASK_CAUSAL) {
                 int64_t causalKvEnd;
-                if (d512) {
+                if (d512 || IsDN) {
                     // Bottom-right aligned center of the tile's last row; use
                     // the actual tile rows so tail tiles do not over-extend.
                     causalKvEnd = static_cast<int64_t>(qSTileIdx) * qBaseTile_ + qSBlockSize + kvSeqlen - qSeqlen;
@@ -841,7 +847,20 @@ class FAIKernel950 {
                     // Task n's final lse rescale may still read the other slot.
                     epilogueOnlineSoftmax.SetStatsSlot(taskStatsSlot);
                     if constexpr (maskCategory == MaskCategory::MASK_CAUSAL) {
-                        if (d512) {
+                        if constexpr (IsDN) {
+                            // Each DN lane is a query row. Only tiles touching the diagonal need a mask.
+                            const int32_t qCenter = static_cast<int32_t>(qSTileStart + kvSeqlen - qSeqlen);
+                            const uint32_t kvStartIdx = kvSTileIdx * kvBaseTile_;
+                            if (qCenter < static_cast<int32_t>(kvStartIdx + kvSTileSizeAct - 1U)) {
+                                epilogueOnlineSoftmax.template RunDn<true>(
+                                    l1PTensorTla, actualBlockShapeQK, kvSTileRelIdx == 0, ubSBufId, l1PBufId,
+                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize, qCenter, kvStartIdx);
+                            } else {
+                                epilogueOnlineSoftmax.template RunDn<false>(
+                                    l1PTensorTla, actualBlockShapeQK, kvSTileRelIdx == 0, ubSBufId, l1PBufId,
+                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                            }
+                        } else if (d512) {
                             // Positional causal mask: center of the tile's
                             // first logical row, bottom-right aligned with the
                             // effective Q/KV lengths.
@@ -935,8 +954,9 @@ class FAIKernel950 {
                         }
                     } else {
                         if constexpr (IsDN) {
-                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, 1, qSBlockSize, qNBlockSize);
+                            epilogueOnlineSoftmax.template RunDn<false>(
+                                l1PTensorTla, actualBlockShapeQK, kvSTileRelIdx == 0, ubSBufId, l1PBufId,
+                                qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
                         } else {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
                                                   l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
@@ -1356,9 +1376,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                            kvSeqlenAllocated,
                            storage};
     Kernel faInfer;
-    // Cross-group tail fusion is a masked-only decomposition: the unmasked path
-    // runs the DN variant, which has no KV segments. The AICPU metadata applies
-    // the same rule, so the batch/task mapping stays in sync.
+    // Generic masked kernels decode cross-group tails as planned by the host or AICPU.
     if constexpr (maskCategory != MaskCategory::NO_MASK) {
         faInfer.template operator()<true>(params);
     } else {
@@ -1391,7 +1409,9 @@ __schedmode__(1) CATLASS_GLOBAL
                    uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
 {
     const auto* plan = reinterpret_cast<__gm__ const FAInferTilingData*>(tiling);
-    if (workspace != nullptr && plan->flashDecodeFlag != 0U) {
+    // An asynchronous metadata plan can require the segmented tail kernel even without a workspace.
+    if ((workspace != nullptr && plan->flashDecodeFlag != 0U) ||
+        (maskCategory == MaskCategory::MASK_CAUSAL && plan->fusedCrossGroup != 0U)) {
         RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
                    HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
                                workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
