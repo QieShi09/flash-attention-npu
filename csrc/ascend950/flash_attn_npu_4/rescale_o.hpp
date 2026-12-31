@@ -604,7 +604,7 @@ class FARescaleOBlockImpl {
     __aicore__ inline void ScatterGroupedOutput(TensorDst& gOTensor, uint32_t qSBlockSize, uint32_t rowStart,
                                                 uint32_t rowCount, uint32_t embedV, uint32_t outputStride,
                                                 uint32_t oHeadStride, uint32_t colStride,
-                                                uint32_t fullyMaskedRowsPerHead)
+                                                uint32_t fullyMaskedRowsPerHead, uint32_t validQRows)
     {
         auto gO = gOTensor.data();
         // zero fully-masked Q rows in UB (causal Sq>Sk).
@@ -644,9 +644,12 @@ class FARescaleOBlockImpl {
             uint32_t localS = groupRow % qSBlockSize;
             uint32_t rowsThisHead = qSBlockSize - localS;
             rowsThisHead = rowsThisHead < remainingRows ? rowsThisHead : remainingRows;
-            AscendC::DataCopyPad(gO[head * oHeadStride + localS * outputStride], goUbTensor16[ubRowOffset * colStride],
-                                 AscendC::DataCopyExtParams(rowsThisHead, embedV * sizeof(ElementO), srcRowGap,
-                                                            (outputStride - embedV) * sizeof(ElementO), 0));
+            if (localS < validQRows) {
+                const uint32_t valid = AscendC::Std::min(rowsThisHead, validQRows - localS);
+                AscendC::DataCopyPad(gO[head * oHeadStride + localS * outputStride], goUbTensor16[ubRowOffset * colStride],
+                                     AscendC::DataCopyExtParams(valid, embedV * sizeof(ElementO), srcRowGap,
+                                                                (outputStride - embedV) * sizeof(ElementO), 0));
+            }
             groupRow += rowsThisHead;
             ubRowOffset += rowsThisHead;
             remainingRows -= rowsThisHead;
@@ -680,7 +683,8 @@ class FARescaleOBlockImpl {
     // aliases OnlineSoftmax's maskUb on the following task.
     __aicore__ inline void WriteGroupedLse(AscendC::GlobalTensor<float> gLse, uint32_t qSBlockSize,
                                            uint32_t qNBlockSize, uint32_t lseHeadStride, bool isDN,
-                                           uint32_t fullyMaskedRowsPerHead, int32_t delStartRow = 0,
+                                           uint32_t fullyMaskedRowsPerHead, uint32_t validQRows,
+                                           int32_t delStartRow = 0,
                                            int32_t delEndRow = 0, uint32_t qSeqlen = 0, uint32_t qSTileStart = 0)
     {
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
@@ -779,8 +783,11 @@ class FARescaleOBlockImpl {
                 uint32_t localS = groupRow % qSBlockSize;
                 uint32_t rowsThisHead = qSBlockSize - localS;
                 rowsThisHead = rowsThisHead < remainingRows ? rowsThisHead : remainingRows;
-                AscendC::DataCopyPad(gLse[head * lseHeadStride + localS], goUbTensor32[ubRowOffset * FLOAT_BLOCK_SIZE],
-                                     AscendC::DataCopyExtParams(rowsThisHead, sizeof(float), 0, 0, 0));
+                if (localS < validQRows) {
+                    const uint32_t valid = AscendC::Std::min(rowsThisHead, validQRows - localS);
+                    AscendC::DataCopyPad(gLse[head * lseHeadStride + localS], goUbTensor32[ubRowOffset * FLOAT_BLOCK_SIZE],
+                                         AscendC::DataCopyExtParams(valid, sizeof(float), 0, 0, 0));
+                }
                 groupRow += rowsThisHead;
                 ubRowOffset += rowsThisHead;
                 remainingRows -= rowsThisHead;
@@ -1121,8 +1128,12 @@ class FARescaleOBlockImpl {
                int32_t delEndRow = 0, uint32_t qSeqlen = 0, uint32_t qSTileStart = 0,
                AscendC::GlobalTensor<float> gPartialO = {}, AscendC::GlobalTensor<float> gPartialLse = {},
                bool writePartial = false, uint32_t partialId = 0, uint32_t fdRowCapacity = 0,
-               uint32_t fdLseSubStride = 0, float vDequantScale = 1.0f, bool d512Mode = false, bool checkDm = true)
+               uint32_t fdLseSubStride = 0, float vDequantScale = 1.0f, bool d512Mode = false, bool checkDm = true,
+               uint32_t validQRows = 0U)
     {
+        if (validQRows == 0U) {
+            validQRows = qSBlockSize;
+        }
         if constexpr (FULL_QUANT_FP8) {
             vDequantScale_ = vDequantScale;
         }
@@ -1192,13 +1203,13 @@ class FARescaleOBlockImpl {
         if (!writePartial && qNBlockSize > 1U && rowNumCurSubCore > 0U && isLastKvSTile) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
             ScatterGroupedOutput(gOTensor, qSBlockSize, rowOffsetCurSubCore, rowNumCurSubCore, colNumOri, outputStride,
-                                 oHeadStride, colStrideCurSubCore, fullyMaskedRowsPerHead);
+                                 oHeadStride, colStrideCurSubCore, fullyMaskedRowsPerHead, validQRows);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
         }
         if constexpr (LseMode) {
             if constexpr (std::is_same_v<SMDtype, float>) {
                 if (!writePartial && rowNumCurSubCore > 0U && isLastKvSTile) {
-                    WriteGroupedLse(gLse, qSBlockSize, qNBlockSize, lseHeadStride, isDN, fullyMaskedRowsPerHead,
+                    WriteGroupedLse(gLse, qSBlockSize, qNBlockSize, lseHeadStride, isDN, fullyMaskedRowsPerHead, validQRows,
                                     delStartRow, delEndRow, qSeqlen, qSTileStart);
                 }
             }

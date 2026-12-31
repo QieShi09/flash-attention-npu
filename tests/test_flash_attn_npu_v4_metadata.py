@@ -24,6 +24,29 @@ from flash_attn_npu_4 import (  # noqa: E402
 )
 
 
+@pytest.mark.golden_api("flash_attn_func")
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950 DN fusion")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "q_len, kv_len, heads, kv_heads, dim",
+    [(1, 128, 8, 8, 64), (3, 257, 8, 4, 128), (16, 129, 7, 7, 192), (8, 256, 8, 4, 256)],
+)
+def test_950_dn_preserves_kv_heads(q_len, kv_len, heads, kv_heads, dim, causal):
+    """Each fused KV head must keep its own QK scores, probabilities and PV result."""
+    from tests.common.test_utils import make_golden_attention_mask
+
+    torch.manual_seed(371)
+    dtype = torch.float16
+    q = torch.randn(28, q_len, heads, dim, dtype=dtype)
+    k = torch.randn(28, kv_len, kv_heads, dim, dtype=dtype)
+    v = torch.randn_like(k)
+    out, lse = flash_attn_func(q.npu(), k.npu(), v.npu(), causal=causal, num_splits=1, return_lse=True)
+    mask, _, _ = make_golden_attention_mask(q_len, kv_len, causal, -1, -1)
+    ref, ref_lse, pt, pt_lse = ref_flash_attention_pair(q, k, v, dim**-0.5, mask, dtype)
+    assert_fa_close(out, ref, pt, name="out")
+    assert_fa_close(lse, ref_lse, pt_lse, name="lse")
+
+
 @pytest.mark.parametrize("layout", ["BSND", "TND"])
 @pytest.mark.parametrize("num_pages", [1, 2])
 def test_paged_swa_inferred_kv_length_ignores_unused_capacity(layout, num_pages):

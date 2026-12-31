@@ -201,7 +201,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
     // srcNdMatrixStride of the Nd2Nz copy (one ND matrix per Q head).
     template <class TensorA>
     __aicore__ inline void loadQGM(TensorA& gATensor, GemmCoord actualOriShape, uint32_t qSBlockSize,
-                                   uint32_t qNBlockSize, int64_t qHeadStride, QueryL1Slot qSlot)
+                                   uint32_t qNBlockSize, int64_t qHeadStride, QueryL1Slot qSlot,
+                                   uint32_t rowPitch = 0U)
     {
         using CopyGmToL1B = typename TileCopy_::template CopyGmToL1B<TensorA>;
         CopyGmToL1B copyGmToL1B;
@@ -212,6 +213,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         auto l1ATensorTla = tla::MakeTensor(GetL1ATensor(qSlot.index), l1ALayoutTla, Arch::PositionL1{});
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(qSlot.FreeEvent());
+        const uint32_t pitch = rowPitch == 0U ? qSBlockSize : rowPitch;
         // zN packs the N dim in 16-column fractal blocks; a >16-head fused unit
         // would cross a block boundary with a single Nd2Nz, so load in chunks
         // anchored on the head base offset inside the shared Q L1 slot.
@@ -221,9 +223,9 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             auto gAChunk = tla::MakeTensor(gATensor.data()[static_cast<uint64_t>(headBase) * qHeadStride],
                                            gATensor.layout(), Arch::PositionGM{});
             auto l1QTile =
-                GetTile(l1ATensorTla, tla::MakeCoord(0, headBase * qSBlockSize), tla::MakeShape(embed, qSBlockSize));
+                GetTile(l1ATensorTla, tla::MakeCoord(0, headBase * pitch), tla::MakeShape(embed, qSBlockSize));
             auto gmQTile = GetTile(gAChunk, tla::MakeCoord(0, 0), tla::MakeShape(embed, qSBlockSize));
-            copyGmToL1B(l1QTile, gmQTile, nHeads, static_cast<uint32_t>(qHeadStride), qSBlockSize * C0_ELEMS);
+            copyGmToL1B(l1QTile, gmQTile, nHeads, static_cast<uint32_t>(qHeadStride), pitch * C0_ELEMS);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
@@ -518,10 +520,12 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(segL1BEventId);
                 for (uint32_t mL0Itr = 0; mL0Itr < mL0LoopNum; mL0Itr++) {
                     uint32_t l0TileMAct = (mL0Itr == mL0LoopNum - 1) ? (rowsPerSeg - mL0Itr * L0_TILE_M) : L0_TILE_M;
-                    // uint32_t mLoopCounter = GetCurLoopCounter(kvSTileIdx, mL0LoopNum, mL0Itr);
-                    // different m chunks will be concated in the same piece of l0C buffer
-                    auto l0CTensorTlaTile = GetTile(l0CTensorTla, tla::MakeCoord(0, segBase + mL0Itr * L0_TILE_M),
-                                                    tla::MakeShape(l0TileNAct, l0TileMAct));
+                    // TileMmadTla passes data() directly to Mmad. A GetTile
+                    // coordinate alone does not move the L0C write pointer.
+                    const uint32_t dstCol = segBase + mL0Itr * L0_TILE_M;
+                    auto l0CTensorTlaTile = tla::MakeTensor(
+                        GetL0CTensor(l0CBufId)[dstCol * RoundUp(l0TileNAct, 16U)],
+                        tla::MakeLayoutL0C(l0TileNAct, l0TileMAct), Arch::PositionL0C{});
                     for (uint32_t kL0Itr = 0; kL0Itr < kL0LoopNum; kL0Itr++) {
                         uint32_t l0ALoopCounter = prefixSumL0AStages + static_cast<uint64_t>(seg) * l0AStageStride +
                                                   GetCurLoopCounter(mL0Itr, kL0LoopNum, kL0Itr);

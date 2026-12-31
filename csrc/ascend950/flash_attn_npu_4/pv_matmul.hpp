@@ -270,12 +270,9 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         AscendC::DataCopy(l1BTile.data()[dstOffset], gBTile.data()[srcOffset], repeatParams);
     }
 
-    // Segmented == false compiles to the plain single-tile PV pipeline.
-    // FusedDn == true merges several KV heads of one DN unit into a single PV
-    // tile: each segment loads its own V into a rotating L1 slot and
-    // accumulates [segmentRows, embedV] into its own L0C row range; the whole
-    // [rowNum, embedV] tile is FixPiped once (the DN dualDstCtl path needs
-    // n % 32 == 0, so per-segment FixPipe is not usable here).
+    // Fused DN shares one softmax and one PV-ready signal across the KV
+    // heads. Mmad writes each head as a compact L0C matrix. FixPipe places
+    // those matrices at their corresponding row offsets in the two AIVs.
     template <bool Segmented = false, bool FusedDn = false, class TensorB, class TensorC>
     __aicore__ inline void
     operator()(TensorB& gBTensorArg, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
@@ -501,8 +498,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             uint32_t l0CEventId = l0CBufId + 2;
             auto l0CLayoutTla = tla::MakeLayoutL0C(rowNum, l0TileNPhysical);
             auto l0CTensorTla = tla::MakeTensor(GetL0CTensor(l0CBufId), l0CLayoutTla, Arch::PositionL0C{});
-            // FusedDn loops over the KV-head segments inside each nL0 chunk so
-            // the whole [rowNum, embedV] L0C tile can be FixPiped once.
+            // All segments of a column tile share the same L0C buffer.
             for (uint32_t seg = 0; seg < segTotalAct; ++seg) {
                 const uint32_t segBase = seg * rowsPerSeg;
                 if constexpr (FusedDn) {
@@ -520,9 +516,10 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                 }
                 for (uint32_t mL0Itr = 0; mL0Itr < mL0LoopNum; mL0Itr++) {
                     uint32_t l0TileMAct = (mL0Itr == mL0LoopNum - 1) ? (rowsPerSeg - mL0Itr * L0_TILE_M) : L0_TILE_M;
-                    // different m chunks will be concated in the same piece of l0C buffer
-                    auto l0CTensorTlaTile = GetTile(l0CTensorTla, tla::MakeCoord(segBase + mL0Itr * L0_TILE_M, 0),
-                                                    tla::MakeShape(l0TileMAct, l0TileNAct));
+                    // A logical tile coordinate does not offset Mmad's data() pointer.
+                    auto l0CTensorTlaTile = tla::MakeTensor(
+                        GetL0CTensor(l0CBufId)[segBase * l0TileNPhysical],
+                        tla::MakeLayoutL0C(l0TileMAct, l0TileNPhysical), Arch::PositionL0C{});
                     for (uint32_t kL0Itr = 0; kL0Itr < kL0LoopNum; kL0Itr++) {
                         uint32_t kvL0Offset = kL0Itr * L0_TILE_K;
                         uint32_t l0ALoopCounter = prefixSumL0AStages + static_cast<uint64_t>(seg) * l0AStageStride +
@@ -562,7 +559,9 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                 loadData2DParamsA.kStep = RoundUp(l0TileMAct, 16) / 16;
                                 loadData2DParamsA.srcStride = RoundUp(l0TileKAct, 16) / 16;
                                 loadData2DParamsA.dstStride = RoundUp(l0TileMAct, 16) / 16;
-                                AscendC::LoadData(l0ACur, l1ATensorTla.data(), loadData2DParamsA);
+                                // RunDn stores P in contiguous blocks of 16 KV columns per Q row.
+                                const uint32_t pOffset = segBase * RoundUp(l0TileKAct, 16U);
+                                AscendC::LoadData(l0ACur, l1ATensorTla.data()[pOffset], loadData2DParamsA);
                             }
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
                         }
@@ -622,7 +621,17 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             // rounded up by 8 and splited in half to each AIV
             // valid rows in AIV0: [0, mFixPAligned8 / 2 - 1]
             // valid rows in AIV1: [mFixPAligned8 / 2, rowNum - 1]
-            if constexpr (Segmented && !FusedDn) {
+            if constexpr (FusedDn) {
+                // Each compact NZ matrix has its own M stride. Use the same
+                // 32-row split as the DN rescale epilogue, including odd groups.
+                for (uint32_t seg = 0U; seg < segTotalAct; ++seg) {
+                    const uint32_t base = seg * rowsPerSeg;
+                    auto src = tla::MakeTensor(GetL0CTensor(l0CBufId)[base * l0TileNPhysical],
+                                               tla::MakeLayoutL0C(rowsPerSeg, l0TileNPhysical), Arch::PositionL0C{});
+                    CopyFusedSegmentToUB<32U>(ubCTensor, src, base, rowsPerSeg, rowNum, nL0Itr * l0TileNStep,
+                                              l0TileNPhysical);
+                }
+            } else if constexpr (Segmented) {
                 CopyFusedSegmentToUB(ubCTensor, l0CTensorTla, rowOffset, rowNum, totalRows, nL0Itr * l0TileNStep,
                                      l0TileNPhysical);
             } else if constexpr (!ENABLE_DN_) {

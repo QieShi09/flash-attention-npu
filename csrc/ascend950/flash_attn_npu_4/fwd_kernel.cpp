@@ -110,6 +110,7 @@ class FAIKernel950 {
         uint32_t rowNum;
         uint32_t kvSLoopCount;
         uint32_t qSBlockSize;
+        uint32_t validQRows;
         uint32_t qNBlockSize;
         uint32_t statsSlot;
         uint32_t fullyMaskedRowsPerHead;
@@ -584,7 +585,8 @@ class FAIKernel950 {
             if constexpr (IsDN) {
                 if constexpr (kvcacheType == CacheMode::normalCache) {
                     dnSegHeads = AscendC::Std::min(headsRemaining, groupSize);
-                    const uint32_t rowBudget = 64U / AscendC::Std::max(1U, qSBlockSize);
+                    const uint32_t pitch = fa950_task::DnRowPitch(qSBlockSize, dnSegHeads);
+                    const uint32_t rowBudget = 64U / AscendC::Std::max(1U, pitch);
                     const uint32_t segCap = AscendC::Std::max(1U, rowBudget / dnSegHeads);
                     const uint32_t segWant = AscendC::Std::max(1U, (32U + dnSegHeads - 1U) / dnSegHeads);
                     constexpr bool kDnFuseOn = true;
@@ -616,8 +618,13 @@ class FAIKernel950 {
                     segmentHeads = qNBlockSize / segmentCount;
                 }
             }
-            const uint32_t segmentRows = qSBlockSize * segmentHeads;
-            uint32_t rowNum = qSBlockSize * qNBlockSize;
+            // Keep logical lengths for mask boundaries and GM writes. DN requires
+            // each KV segment to begin at a 16-row boundary inside Cube.
+            const uint32_t rowPitch = IsDN && segmentCount > 1U
+                                          ? fa950_task::DnRowPitch(qSBlockSize, segmentHeads)
+                                          : qSBlockSize;
+            const uint32_t segmentRows = rowPitch * segmentHeads;
+            uint32_t rowNum = rowPitch * qNBlockSize;
 #ifdef __DAV_CUBE__
             gmOffsetQ = qBOffset + qSOffset * strideQ + qNStartIdx * qHeadStride;
             // Issue Q GM->L1 MTE2 as early as possible so its HBM latency overlaps
@@ -630,7 +637,8 @@ class FAIKernel950 {
             const Gemm::Block::QueryL1Slot qSlot{taskSeq & (qL1BufNum_ - 1U)};
             GemmCoord actualBlockShapeQ{rowNum, embed_, 0};
             if constexpr (IsDN) {
-                blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride, qSlot);
+                blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride,
+                                     qSlot, rowPitch);
             } else if (segmentCount == 1U) {
                 blockMmadQK.template loadQGM<false>(gmQTensorTla, actualBlockShapeQ, qSBlockSize, qNBlockSize,
                                                     qHeadStride, qSlot);
@@ -853,7 +861,8 @@ class FAIKernel950 {
                 pvTask.lseHeadStride = lseHeadStride;
                 pvTask.rowNum = rowNum;
                 pvTask.kvSLoopCount = kvSLoopCount;
-                pvTask.qSBlockSize = qSBlockSize;
+                pvTask.qSBlockSize = rowPitch;
+                pvTask.validQRows = qSBlockSize;
                 pvTask.qNBlockSize = qNBlockSize;
                 pvTask.statsSlot = taskStatsSlot;
                 pvTask.fullyMaskedRowsPerHead = fullyMaskedRowsPerHead;
@@ -967,7 +976,7 @@ class FAIKernel950 {
                             if constexpr (IsDN) {
                                 epilogueOnlineSoftmax.RunCausalDn(l1PTensorTla, actualBlockShapeQK,
                                                                   (kvSTileRelIdx == 0), ubSBufId, l1PBufId, qkReadyFlag,
-                                                                  softmaxReadyFlag, qSBlockSize, qNBlockSize,
+                                                                  softmaxReadyFlag, rowPitch, qNBlockSize,
                                                                   qTileCenterStart, kvSStartIdx);
                             } else if (d512) {
                                 epilogueOnlineSoftmax.template RunPositionalD512<false>(
@@ -985,7 +994,7 @@ class FAIKernel950 {
                             if constexpr (IsDN) {
                                 epilogueOnlineSoftmax.RunNonCausalDn(
                                     l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
-                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                                    qkReadyFlag, softmaxReadyFlag, rowPitch, qNBlockSize);
                             } else {
                                 epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
                                                       l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
@@ -1040,7 +1049,7 @@ class FAIKernel950 {
                         if constexpr (IsDN) {
                             epilogueOnlineSoftmax.RunNonCausalDn(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0),
                                                                  ubSBufId, l1PBufId, qkReadyFlag, softmaxReadyFlag,
-                                                                 qSBlockSize, qNBlockSize);
+                                                                 rowPitch, qNBlockSize);
                         } else {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
                                                   l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
@@ -1146,7 +1155,7 @@ class FAIKernel950 {
                         fmRowsPerHead, pvTask.qSBlockSize, pvTask.qNBlockSize, pvTask.lseHeadStride, pvTask.strideO,
                         pvTask.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
                         gPartialLse, pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_, fdLseSubStride_,
-                        1.0f, d512, flashDecodeFlag_ == 0U && fdBaseTaskStart < 0);
+                        1.0f, d512, flashDecodeFlag_ == 0U && fdBaseTaskStart < 0, pvTask.validQRows);
 
 #endif
                     ++pvIssued;

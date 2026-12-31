@@ -35,6 +35,15 @@ FA950_TASK_INLINE uint32_t CeilDiv(uint32_t n, uint32_t d)
     return (n + d - 1U) / d;
 }
 
+// Each KV head must start on a full 16-row fractal in Q, P and L0C.
+// Pad the per-head pitch only inside the fused unit, never in GM.
+FA950_TASK_INLINE uint32_t DnRowPitch(uint32_t rows, uint32_t group)
+{
+    const uint32_t lowBit = group & (0U - group);
+    const uint32_t alignment = 16U / (lowBit < 16U ? lowBit : 16U);
+    return CeilDiv(rows, alignment) * alignment;
+}
+
 FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t qTile, bool allowOddHeadTile)
 {
     uint32_t tile = rows == 0U ? MAX_Q_ROWS : (MAX_Q_ROWS / rows) / 2U * 2U;
