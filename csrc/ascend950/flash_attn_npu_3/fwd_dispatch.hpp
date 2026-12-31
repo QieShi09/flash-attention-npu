@@ -42,6 +42,8 @@ struct FwdLaunchArgs {
     uint8_t* k_descale_device = nullptr;
     uint8_t* v_descale_device = nullptr;
     FwdStorageParams storage;
+    // Vector pass width for rescale O, selected from Dv on the host.
+    uint32_t col_blocks = 64U;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
@@ -53,24 +55,27 @@ static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend 
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(offsetof(FwdLaunchArgs, stream) == 24, "cross-frontend launch ABI");
 
-// Per-(dtype, layout) implementation, defined in fwd_dispatch_impl.hpp and
-// explicitly instantiated per (dtype, Format) in
-// autogen/fwd_dispatch_<dtype>_<layout>.cpp.
-template <typename DType, Format kLayout>
-void launch_fwd_impl(const FwdLaunchArgs& a);
+// Keep each (dtype, layout, rescale width) specialization in exactly one
+// generated translation unit. The host frontend does not expose ASC dtypes.
+template <typename DType, Format kLayout, uint32_t ColBlocks>
+void launch_fwd_width(const FwdLaunchArgs& a);
 
-// Explicit instantiations live in the ASC autogen TUs; host TUs must not
-// name the ASC dtype types, so hide the declarations from the host build.
 #if defined(__CCE__)
-extern template void launch_fwd_impl<float8_e4m3_t, Format::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<float8_e4m3_t, Format::BSND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<float8_e4m3_t, Format::BNSD>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<bfloat16_t, Format::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<bfloat16_t, Format::BSND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<bfloat16_t, Format::BNSD>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<half, Format::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<half, Format::BSND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<half, Format::BNSD>(const FwdLaunchArgs& a);
+#define FA950_EXTERN_WIDTHS(DTYPE, LAYOUT) \
+    extern template void launch_fwd_width<DTYPE, LAYOUT, 64U>(const FwdLaunchArgs&); \
+    extern template void launch_fwd_width<DTYPE, LAYOUT, 128U>(const FwdLaunchArgs&); \
+    extern template void launch_fwd_width<DTYPE, LAYOUT, 192U>(const FwdLaunchArgs&); \
+    extern template void launch_fwd_width<DTYPE, LAYOUT, 256U>(const FwdLaunchArgs&)
+FA950_EXTERN_WIDTHS(float8_e4m3_t, Format::TND);
+FA950_EXTERN_WIDTHS(float8_e4m3_t, Format::BSND);
+FA950_EXTERN_WIDTHS(float8_e4m3_t, Format::BNSD);
+FA950_EXTERN_WIDTHS(bfloat16_t, Format::TND);
+FA950_EXTERN_WIDTHS(bfloat16_t, Format::BSND);
+FA950_EXTERN_WIDTHS(bfloat16_t, Format::BNSD);
+FA950_EXTERN_WIDTHS(half, Format::TND);
+FA950_EXTERN_WIDTHS(half, Format::BSND);
+FA950_EXTERN_WIDTHS(half, Format::BNSD);
+#undef FA950_EXTERN_WIDTHS
 #endif
 
 // Dtype/quant-agnostic entry, defined in fwd_dispatch_impl.hpp. Host TUs call
@@ -78,9 +83,6 @@ extern template void launch_fwd_impl<half, Format::BNSD>(const FwdLaunchArgs& a)
 // that compiles flash_api.cpp / mha_fwd.cpp for torch >= 2.14).
 void launch_fwd_dispatch(const FwdLaunchArgs& a);
 
-// Runtime entry: kLayout is picked from a.layout at runtime, then the matching
-// dtype's launcher is selected. launch_fwd_impl is explicitly instantiated
-// per (dtype, Format) in the autogen TUs.
 inline void launch_fwd(const FwdLaunchArgs& a)
 {
     launch_fwd_dispatch(a);

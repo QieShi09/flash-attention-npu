@@ -487,10 +487,10 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         tilingDevice = static_cast<uint8_t*>(tiling_dev.data_ptr());
     }
 
-    // The DN tile carries a single KV head. Keep segmented tails and FlashDecode
-    // on the generic kernel. Metadata plans are resolved on device in FAInferDn.
+    // Dense DN can consume multi-head tasks. Keep legacy segmented causal
+    // plans and FlashDecode on the generic kernel. Metadata is resolved on device.
     const bool enableDN = !flashDecodeEnabled && !is_local && head_size_q <= 256 && head_size_v <= 256 &&
-                          !(is_causal && tilingData.fusedCrossGroup);
+                          !(is_causal && tilingData.fusedCrossGroup && tilingData.dnHeadGroupBudget == 0U);
     const bool needsTriu = is_local || (is_causal && (!enableDN || scheduler_metadata_.has_value()));
     if (needsTriu && quantMode == 0 && !d512_heads) {
         mask_npu_tensor = MakeDeviceTriuMask();
@@ -602,7 +602,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         {paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(1)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(1)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
-         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U}};
+         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U},
+        head_size_v <= 64 ? 64U : (head_size_v <= 128 ? 128U : (head_size_v <= 192 ? 192U : 256U))};
     // RunOpApiV2 keeps the kernel launch inside a torch_npu op context so it can
     // be captured by NPUGraph; an explicit aclrtSynchronizeStream here would
     // fail graph capture with a device error.

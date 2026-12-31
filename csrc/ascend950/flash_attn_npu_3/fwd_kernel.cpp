@@ -57,7 +57,7 @@ static constexpr uint32_t PV_DESC_SLOTS = PRE_LAUNCH + 2;
 
 template <class BlockMmadQK, class EpilogueOnlineSoftmax, class BlockMmadPV, class EpilogueRescaleO, Format qFormat,
           Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape, MaskCategory maskCategory,
-          CacheLayout cacheLayout, bool IsDN, bool LseMode>
+          CacheLayout cacheLayout, bool IsDN, bool LseMode, uint32_t ColBlocks>
 class FAIKernel950 {
   public:
     using ArchTag = typename BlockMmadQK::ArchTag;
@@ -110,6 +110,7 @@ class FAIKernel950 {
         uint32_t rowNum;
         uint32_t kvSLoopCount;
         uint32_t qSBlockSize;
+        uint32_t validQRows;
         uint32_t qNBlockSize;
         uint32_t statsSlot;
         uint32_t fullyMaskedRowsPerHead;
@@ -259,7 +260,15 @@ class FAIKernel950 {
         qL1BufNum_ = qL1BufNum_ == 2U && 2U * qSlotBytes + kBytes + pBytes + vBytes <= ArchTag::L1_SIZE ? 2U : 1U;
         const auto l1Plan = fa950_plan::MakeL1Plan(qSlotBytes, qL1BufNum_, kSlotBytes, kL1BufNum_, pSlotBytes,
                                                    pL1BufNum_, vSlotBytes, vL1BufNum_, ArchTag::L1_SIZE);
-        const auto ubPlan = fa950_plan::KernelUbPlan(embedV_, qBaseTile_);
+        auto ubPlan = fa950_plan::KernelUbPlan(embedV_, qBaseTile_);
+        if constexpr (IsDN && LseMode) {
+            // DN masks are computed in registers. Reuse the vacant mask buffer
+            // for single-head LSE stores without waiting for the output DMA.
+            if (ubPlan.lseBytes == 0U) {
+                ubPlan.lse = ubPlan.mask;
+                ubPlan.lseBytes = 64U * sizeof(float);
+            }
+        }
         otmpStages_ = ubPlan.otmpStages;
         const uint32_t ubSRoundTile = 128;
 
@@ -373,12 +382,7 @@ class FAIKernel950 {
         // the task loop only decodes indexes instead of recomputing the tile
         // rules on every core and every task.
         const uint32_t batchCount = faiTilingData->batch;
-        if constexpr (IsDN && maskCategory == MaskCategory::MASK_CAUSAL) {
-            // Use the same launch parameters for host and asynchronous metadata plans.
-            taskOrderMode_ = fa950_task::CausalDnOrder(taskOrderMode_, faiTilingData->maxQSeqlen,
-                                                      faiTilingData->maxKvSeqlen, embed_, kvHeads_, qBaseTile_,
-                                                      coreNum, batchCount);
-        }
+        const uint32_t dnBudget = static_cast<uint32_t>(faiTilingData->dnHeadGroupBudget);
         // Short-KV (single KV tile per task) MHA: merging distinct KV heads is
         // what pays off there, so allow cross-group fusion even for group == 1.
         // Must match host tiling / AICPU metadata exactly (task count contract).
@@ -387,7 +391,7 @@ class FAIKernel950 {
             return flashDecodeFlag_ != 0U
                        ? fa950_task::FdShape(rows, qHeads_, kvHeads_, qBaseTile_, false)
                        : fa950_task::MakeShape(rows, qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
-                                               qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
+                                               qFormat != Format::TND, false, FusedGroups, tinyKvFusion, dnBudget);
         };
         fa950_task::Shape taskShape = makeShape(static_cast<uint32_t>(qSeqlen));
         uint32_t curTotalTaskNum = flashDecodeFlag_ != 0U ? taskShape.totalTasks : firstBatchTaskNum_;
@@ -559,20 +563,25 @@ class FAIKernel950 {
             // that reuse the same L1 Q tile and accumulate into the same rows.
             uint32_t segmentCount = 1U;
             uint32_t segmentHeads = qNBlockSize;
-            if constexpr (FusedGroups) {
+            if constexpr (FusedGroups || IsDN) {
                 if (qNBlockSize > groupSize) {
                     segmentCount = qNBlockSize / groupSize;
                     segmentHeads = qNBlockSize / segmentCount;
                 }
             }
-            const uint32_t segmentRows = qSBlockSize * segmentHeads;
+            // Keep logical lengths for mask boundaries and GM writes. DN requires
+            // each KV segment to begin at a 16-row boundary inside Cube.
+            const uint32_t rowPitch = IsDN && segmentCount > 1U
+                                          ? fa950_task::DnRowPitch(qSBlockSize, segmentHeads)
+                                          : qSBlockSize;
+            const uint32_t segmentRows = rowPitch * segmentHeads;
             const int64_t vHeadStride = vHeadStrideL1;
             // P is written back per KV head so each segment starts on a 16-row
             // L1 boundary; single-segment tasks keep the contiguous fast path.
 #ifdef __DAV_VEC__
             epilogueOnlineSoftmax.SetSegmentRows(segmentCount > 1U ? segmentRows : 0U);
 #endif
-            uint32_t rowNum = qSBlockSize * qNBlockSize;
+            uint32_t rowNum = rowPitch * qNBlockSize;
             uint32_t rowNumRound = 0;
             if constexpr (IsDN) {
                 rowNumRound = RoundUp(rowNum, 32U);
@@ -702,7 +711,8 @@ class FAIKernel950 {
             GemmCoord actualBlockShapeQ{rowNum, embed_, 0};
             if (kvSLoopCount != 0U) {
                 if constexpr (IsDN) {
-                    blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride);
+                    blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride,
+                                         rowPitch);
                 } else if (segmentCount == 1U) {
                     blockMmadQK.loadQGM(gmQTensorTla, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride);
                 } else {
@@ -749,7 +759,8 @@ class FAIKernel950 {
                 pvTask.lseOffset = lseOffset;
                 pvTask.rowNum = rowNum;
                 pvTask.kvSLoopCount = kvSLoopCount;
-                pvTask.qSBlockSize = qSBlockSize;
+                pvTask.qSBlockSize = rowPitch;
+                pvTask.validQRows = qSBlockSize;
                 pvTask.qNBlockSize = qNBlockSize;
                 pvTask.fullyMaskedRowsPerHead = fullyMaskedRowsPerHead;
                 pvTask.statsSlot = taskStatsSlot;
@@ -805,10 +816,18 @@ class FAIKernel950 {
                     uint64_t prefixSumL0AStages = l0AStagesIssued;
                     uint64_t prefixSumL0BStages = l0BStagesIssued;
                     if constexpr (IsDN) {
-                        blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
-                                    blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0,
-                                    0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages,
-                                    prefixSumL0BStages);
+                        if (kvcacheType == CacheMode::normalCache && segmentCount > 1U) {
+                            blockMmadQK.template operator()<true>(
+                                gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
+                                blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0,
+                                0, 0, rowPitch, segmentHeads, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages,
+                                segmentCount, segmentRows, kHeadStrideL1, qkL0ATotalStages_, qkL0BTotalStages_);
+                        } else {
+                            blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
+                                        blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_,
+                                        0, 0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages,
+                                        prefixSumL0BStages);
+                        }
                     } else {
                         for (uint32_t seg = 0U; seg < segmentCount; ++seg) {
                             GemmCoord segmentShape{segmentRows, kvSTileSizeAct, embed_};
@@ -854,11 +873,11 @@ class FAIKernel950 {
                             if (qCenter < static_cast<int32_t>(kvStartIdx + kvSTileSizeAct - 1U)) {
                                 epilogueOnlineSoftmax.template RunDn<true>(
                                     l1PTensorTla, actualBlockShapeQK, kvSTileRelIdx == 0, ubSBufId, l1PBufId,
-                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize, qCenter, kvStartIdx);
+                                    qkReadyFlag, softmaxReadyFlag, rowPitch, qNBlockSize, qCenter, kvStartIdx);
                             } else {
                                 epilogueOnlineSoftmax.template RunDn<false>(
                                     l1PTensorTla, actualBlockShapeQK, kvSTileRelIdx == 0, ubSBufId, l1PBufId,
-                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                                    qkReadyFlag, softmaxReadyFlag, rowPitch, qNBlockSize);
                             }
                         } else if (d512) {
                             // Positional causal mask: center of the tile's
@@ -956,7 +975,7 @@ class FAIKernel950 {
                         if constexpr (IsDN) {
                             epilogueOnlineSoftmax.template RunDn<false>(
                                 l1PTensorTla, actualBlockShapeQK, kvSTileRelIdx == 0, ubSBufId, l1PBufId,
-                                qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                                qkReadyFlag, softmaxReadyFlag, rowPitch, qNBlockSize);
                         } else {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
                                                   l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
@@ -989,7 +1008,16 @@ class FAIKernel950 {
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
                     auto gmVLayoutTlaNow = tla::MakeLayout<ElementV, LayoutV>(pvTask.kShapeRow, pvTask.vShapeCol);
                     auto gmVTensorTlaNow = tla::MakeTensor(gV[pvTask.gmOffsetV], gmVLayoutTlaNow, Arch::PositionGM{});
-                    if (pvTask.segmentCount == 1U) {
+                    if (IsDN && kvcacheType == CacheMode::normalCache && pvTask.segmentCount > 1U) {
+                        blockMmadPV.template operator()<true>(
+                            gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
+                            blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
+                            kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued, l0BStagesIssued,
+                            false, 0U, 0U, 0U, true, true, 0U, pvTask.segmentCount, true, true, pvTask.segmentRows,
+                            pvTask.vHeadStride, pvL0ATotalStages_, pvL0BTotalStages_);
+                        l0AStagesIssued += pvL0ATotalStages_ * pvTask.segmentCount;
+                        l0BStagesIssued += pvL0BTotalStages_ * pvTask.segmentCount;
+                    } else if (pvTask.segmentCount == 1U) {
                         blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset],
                                     actualBlockShapePV, blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
                                     pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
@@ -1058,13 +1086,13 @@ class FAIKernel950 {
                     auto gmOTensorTlaNow = tla::MakeTensor(gO[pvTask.gmOffsetO], gmOLayoutTlaNow, Arch::PositionGM{});
                     // Keep the D512 four-piece LO128 path and the producing task's
                     // output geometry, LSE offset and flash-decode partial state.
-                    epilogueRescaleO.template operator()<LseMode>(
+                    epilogueRescaleO.template operator()<LseMode, ColBlocks>(
                         gmOTensorTlaNow, gLse[pvTask.lseOffset], actualBlockShapePV, curTileMod, pipelineTileSeqNow,
                         (kvSTileRelIdxNow == 0), (kvSTileRelIdxNow == pvTask.kvSLoopCount - 1), pvReadyFlag, IsDN,
                         fmRowsPerHead, pvTask.qSBlockSize, pvTask.qNBlockSize, pvTask.lseHeadStride, pvTask.strideO,
                         pvTask.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
                         gPartialLse, pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_, fdLseSubStride_,
-                        1.0f, d512);
+                        1.0f, d512, pvTask.validQRows);
 #endif
                     ++pvIssued;
                 }
@@ -1290,7 +1318,7 @@ class FAIKernel950 {
 };
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                                   GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                                   GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, float scaleValue,
@@ -1355,7 +1383,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;
 
     using Kernel = FAIKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, qFormat, kvFormat,
-                                kvcacheType, kvcacheShape, maskCategory, cacheLayout, false, LseMode>;
+                                kvcacheType, kvcacheShape, maskCategory, cacheLayout, false, LseMode, ColBlocks>;
     FAIKernelParams params{q,
                            k,
                            v,
@@ -1385,7 +1413,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 // SyncAll<false> in the kernel body requires batch-mode scheduling; without it,
 // concurrent streams running other sync kernels can deadlock on core allocation.
 __schedmode__(1) CATLASS_GLOBAL
@@ -1395,13 +1423,13 @@ __schedmode__(1) CATLASS_GLOBAL
                  uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
 {
     RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
-               HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
+               HasSoftcap, ColBlocks>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
                            workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
                            kvSeqlenAllocated, storage);
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 __schedmode__(1) CATLASS_GLOBAL
     void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                    GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
@@ -1409,13 +1437,14 @@ __schedmode__(1) CATLASS_GLOBAL
                    uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
 {
     const auto* plan = reinterpret_cast<__gm__ const FAInferTilingData*>(tiling);
-    // An asynchronous metadata plan can require the segmented tail kernel even without a workspace.
+    // Older causal plans and paged tails use the generic segmented kernel.
     if ((workspace != nullptr && plan->flashDecodeFlag != 0U) ||
-        (maskCategory == MaskCategory::MASK_CAUSAL && plan->fusedCrossGroup != 0U)) {
+        (maskCategory == MaskCategory::MASK_CAUSAL && plan->fusedCrossGroup != 0U &&
+         plan->dnHeadGroupBudget == 0U)) {
         RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
-                   HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                               workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
-                               kvSeqlenAllocated, storage);
+                   HasSoftcap, ColBlocks>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen,
+                                          seqUsedQ, seqUsedKv, workspace, tiling, scaleValue, softcapValue, numBlocks,
+                                          maxNumBlocksPerBatch, kvSeqlenAllocated, storage);
         return;
     }
     using ArchTag = Arch::Ascend950;
@@ -1469,7 +1498,7 @@ __schedmode__(1) CATLASS_GLOBAL
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;
 
     using Kernel = FAIKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, qFormat, kvFormat,
-                                kvcacheType, kvcacheShape, maskCategory, cacheLayout, true, LseMode>;
+                                kvcacheType, kvcacheShape, maskCategory, cacheLayout, true, LseMode, ColBlocks>;
     FAIKernelParams params{q,
                            k,
                            v,

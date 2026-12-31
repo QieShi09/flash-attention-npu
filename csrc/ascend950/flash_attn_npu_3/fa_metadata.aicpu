@@ -123,6 +123,11 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         }
     }
     const bool tinyKvFusion = preMaxKv <= BASE_KV_SIZE;
+    const uint32_t dnBudget = fa950_task::DnGroupBudget(
+        metaArgs->batch, metaArgs->numHeadsK, metaArgs->blockDim, groupSize, preMaxKv, metaArgs->maskType,
+        metaArgs->pagedKV != 0U, metaArgs->quantMode != 0U, metaArgs->embeddingSize, metaArgs->embeddingSizeV);
+    tilingData->dnHeadGroupBudget = dnBudget;
+    tilingData->fusedCrossGroup = 0U;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
         if (seqlensQ != nullptr) {
@@ -139,16 +144,13 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         }
         kvCumSum += kvSeqlen;
         kvCum[batchIdx + 1] = static_cast<int32_t>(kvCumSum);
-        // Cross-group tail fusion needs the masked kernel: the unmasked path runs
-        // the DN variant, which does not implement KV segments. Keeping the
-        // condition mask-only also keeps it identical to the AICore's view.
         // The Q layout is fixed only when the caller supplied no per-batch Q
         // lengths; that is the same condition the pre-prefix API called
         // isVarlen == 0 (see flash_api.cpp: seqlensQAddr == 0).
         const auto shape = fa950_task::MakeShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK,
             qBaseTile, metaArgs->batch, metaArgs->blockDim, seqlensQ == nullptr,
             metaArgs->quantMode != 0U, metaArgs->maskType != 0U,
-            tinyKvFusion);
+            tinyKvFusion, dnBudget);
         const uint32_t curTaskNum = shape.totalTasks;
         tilingData->fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
@@ -164,6 +166,9 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->maxKvSeqlen = maxKvSeqlen;
     tilingData->taskOrderMode =
         fa950_task::TaskOrderMode(metaArgs->maskType, maxQSeqlen, maxKvSeqlen, metaArgs->embeddingSize);
+    tilingData->taskOrderMode = fa950_task::CausalDnOrder(
+        tilingData->taskOrderMode, maxQSeqlen, maxKvSeqlen, metaArgs->embeddingSize, metaArgs->numHeadsK,
+        qBaseTile, metaArgs->blockDim, metaArgs->batch);
     // V3 host FD shape check has no head-group bound; contiguous prefill
     // (maxQ >= qBaseTile >= 64) can never satisfy maxQ <= 16 anyway.
     const bool fdShapeSupported = metaArgs->numSplits != 1U && metaArgs->maskType != 4U && minQSeqlen > 0U &&

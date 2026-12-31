@@ -1762,6 +1762,42 @@ def test_flash_attn_with_kvcache_metadata_matches_tnd_3d_nonpaged():
     )
 
 
+@pytest.mark.golden_api("flash_attn_func")
+@pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 only")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "dtype, q_len, kv_len, heads, kv_heads, dim",
+    [
+        (torch.float16, 1, 128, 8, 8, 64),       # MHA, one KV tile
+        (torch.bfloat16, 3, 257, 8, 4, 128),    # GQA, padded segment and partial KV tile
+        (torch.float16, 16, 129, 7, 7, 192),     # incomplete last group and two PV column tiles
+        (torch.bfloat16, 8, 256, 8, 4, 256),    # full segments
+        (torch.float16, 129, 137, 4, 4, 128),   # full Q block followed by a fused tail
+    ],
+)
+def test_950_dn_fused_heads(monkeypatch, dtype, q_len, kv_len, heads, kv_heads, dim, causal):
+    """Both metadata producers must cover every Q head, including padded DN tails."""
+    from flash_attn_npu_3 import flash_attn_npu_interface_950 as api
+
+    batch = 28
+    torch.manual_seed(371)
+    q = torch.randn(batch, q_len, heads, dim, dtype=dtype)
+    k = torch.randn(batch, kv_len, kv_heads, dim, dtype=dtype)
+    v = torch.randn_like(k)
+    inputs = q.npu(), k.npu(), v.npu()
+    out, lse = flash_attn_func(*inputs, causal=causal, num_splits=1, return_attn_probs=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "get_scheduler_metadata", lambda **kwargs: None)
+        host_out, host_lse = flash_attn_func(*inputs, causal=causal, num_splits=1, return_attn_probs=True)
+
+    ref, ref_lse, pt, pt_lse = ref_flash_attention_pair(
+        q, k, v, dim**-0.5, _attn_mask(q_len, kv_len, causal, WINDOW_SIZE), dtype
+    )
+    for path, actual, actual_lse in (("metadata", out, lse), ("host", host_out, host_lse)):
+        assert_fa_close(actual, ref, pt, name=f"{path} out")
+        assert_fa_close(actual_lse, ref_lse, pt_lse, name=f"{path} lse")
+
+
 @pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 only")
 def test_flash_attn_kvcache_metadata_950_short_kv_swa():
     q = torch.zeros((1, 1, 1, 64), dtype=torch.float16, device="npu")

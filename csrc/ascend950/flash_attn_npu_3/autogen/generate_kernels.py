@@ -34,22 +34,18 @@ class Kernel:
     content: str
 
 
-def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
+def fwd_kernel(dtype_key: str, layout: tuple, col_blocks: int) -> Kernel:
     ctype = DTYPE_MAP[dtype_key]
-    layout_key, display, fmt = layout
+    layout_key, _, fmt = layout
+    # Compile each width independently to bound the memory used by a compiler job.
     content = (
-        PRELUDE + f"// v3 (950) forward FAInfer dispatch, {dtype_key} x {display} variant.\n"
-        "// One explicit instantiation per translation unit so the FAInfer / FAInferDn\n"
-        "// kernel templates compile in parallel across cores; head_dim is a runtime\n"
-        "// tiling axis (not a template parameter), so it is not a generation axis.\n\n"
-        + '#include "fwd_dispatch_impl.hpp"\n\n'
-        + f"template void launch_fwd_impl<{ctype}, {fmt}>(\n"
-        "    const FwdLaunchArgs &a);\n"
+        PRELUDE + '#include "fwd_dispatch_impl.hpp"\n\n'
+        f"template void launch_fwd_width<{ctype}, {fmt}, {col_blocks}U>(const FwdLaunchArgs&);\n"
     )
     return Kernel(
         dtype=dtype_key,
         layout=layout_key,
-        filename=f"fwd_dispatch_{dtype_key}_{layout_key}.cpp",
+        filename=f"fwd_dispatch_{dtype_key}_{layout_key}_{col_blocks}.cpp",
         content=content,
     )
 
@@ -110,7 +106,12 @@ def bwd_mla_kernel(dtype_key: str) -> Kernel:
 def get_all_kernels() -> List[Kernel]:
     bwd_dtypes = ("fp16", "bf16")
     return (
-        [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
+        [
+            fwd_kernel(dtype, layout, width)
+            for dtype in DTYPE_MAP
+            for layout in LAYOUTS
+            for width in (64, 128, 192, 256)
+        ]
         + [
             bwd_kernel(dtype, layout, deterministic)
             for dtype in bwd_dtypes

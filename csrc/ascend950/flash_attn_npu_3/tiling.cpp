@@ -287,6 +287,14 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
 {
     uint32_t totalTaskNum = 0;
     faTilingData.fusedCrossGroup = 0U;
+    const uint32_t dnBudget = fa950_task::DnGroupBudget(
+        faInfo_.batch, faInfo_.kvHeads, blockNum_, faInfo_.numHeads / faInfo_.kvHeads, faInfo_.maxKvSeqlen,
+        static_cast<uint32_t>(faInfo_.maskType), faInfo_.pagedCacheFlag, faInfo_.dataType == DataType::FP8,
+        faInfo_.embeddingSize, faInfo_.embeddingSizeV);
+    faTilingData.dnHeadGroupBudget = dnBudget;
+    faTilingData.taskOrderMode = fa950_task::CausalDnOrder(
+        faTilingData.taskOrderMode, faInfo_.maxQSeqlen, faInfo_.maxKvSeqlen, faInfo_.embeddingSize,
+        faInfo_.kvHeads, qBaseTile_, blockNum_, faInfo_.batch);
     uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
     bool uniformTaskCount = true;
     bool uniformKv = true;
@@ -309,7 +317,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         const auto shape =
             fa950_task::MakeShape(qSeqlen, faInfo_.numHeads, faInfo_.kvHeads, qBaseTile_, faInfo_.batch, blockNum_,
                                   faInfo_.layout != FwdLayout::TND, faInfo_.dataType == DataType::FP8,
-                                  faInfo_.maskType != MaskType::NO_MASK, faInfo_.maxKvSeqlen <= BASE_KV_SIZE);
+                                  faInfo_.maskType != MaskType::NO_MASK, faInfo_.maxKvSeqlen <= BASE_KV_SIZE, dnBudget);
         const uint32_t curTaskNum = shape.totalTasks;
         faTilingData.fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {

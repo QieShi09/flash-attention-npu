@@ -14,7 +14,7 @@
 
 // ─── SWITCH / LAUNCH macros ───────────────────────────────────────
 // Three flat macros; none of them expands another. They are composed only at
-// the use site in launch_fwd_impl(), mirroring the BOOL_SWITCH /
+// the use site in launch_fwd_width(), mirroring the BOOL_SWITCH /
 // MASK_SWITCH / LAUNCH style used elsewhere in this repo.
 
 // Convert a runtime bool into a named compile-time flag.
@@ -46,15 +46,16 @@
     } while (0)
 
 #define FWD_KERNEL_LAUNCH(KERNEL, MASK_CAT, CACHE_MODE_V, PAGE_SHAPE_V, LSE_MODE, HAS_SOFTCAP)                         \
-    KERNEL<DType, float, kLayout, kLayout, CACHE_MODE_V, PAGE_SHAPE_V, MASK_CAT, kCacheLayout, LSE_MODE, HAS_SOFTCAP>  \
+    KERNEL<DType, float, kLayout, kLayout, CACHE_MODE_V, PAGE_SHAPE_V, MASK_CAT, kCacheLayout, LSE_MODE, HAS_SOFTCAP,  \
+           ColBlocks>                                                                                                   \
         <<<a.block_dim, nullptr, a.stream>>>(a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device,  \
                                              a.o_device, a.lse_device, a.q_seq_device, a.kv_seq_device,                \
                                              a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,            \
                                              a.tiling_device, a.scale_value, a.softcap_value, a.num_blocks,            \
                                              a.max_num_blocks_per_batch, a.kv_seqlen_allocated, a.storage)
 
-template <typename DType, Format kLayout>
-void launch_fwd_impl(const FwdLaunchArgs& a)
+template <typename DType, Format kLayout, uint32_t ColBlocks>
+void launch_fwd_width(const FwdLaunchArgs& a)
 {
     // The 950 host path only ever feeds ND-layout KV caches; the kernel
     // observes this as a compile-time template parameter, so no runtime
@@ -72,7 +73,8 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
                     constexpr auto PageShapeV = IsPaged ? PageShape::BnBsND : PageShape::normalShape;
                     FWD_BOOL_SWITCH(a.has_softcap, HasSoftcap, {
                         QuantFA::FAInferDnQuant<DType, float, kLayout, kLayout, CacheModeV, PageShapeV, MaskCat,
-                                                kCacheLayout, LseMode, HasSoftcap><<<a.block_dim, nullptr, a.stream>>>(
+                                                kCacheLayout, LseMode, HasSoftcap, ColBlocks>
+                            <<<a.block_dim, nullptr, a.stream>>>(
                             a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device,
                             a.lse_device, a.q_seq_device, a.kv_seq_device, a.seq_used_q_device, a.seq_used_kv_device,
                             a.workspace_device, a.tiling_device, a.scale_value, a.softcap_value, a.num_blocks,
@@ -103,6 +105,19 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
                 });
             });
         });
+    }
+}
+
+// Select one width before entering the mask/layout switches. This keeps
+// the four rescale bodies out of the inner KV loop, including FP8.
+template <typename DType, Format kLayout>
+inline void launch_fwd_impl(const FwdLaunchArgs& a)
+{
+    switch (a.col_blocks) {
+        case 64U: return launch_fwd_width<DType, kLayout, 64U>(a);
+        case 128U: return launch_fwd_width<DType, kLayout, 128U>(a);
+        case 192U: return launch_fwd_width<DType, kLayout, 192U>(a);
+        default: return launch_fwd_width<DType, kLayout, 256U>(a);
     }
 }
 

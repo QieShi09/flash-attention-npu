@@ -6,11 +6,11 @@
 namespace Catlass::Gemm::Block {
 // A segment can straddle the compact task's AIV boundary. Publish precisely
 // its valid rows to each destination; aligned L0C padding is never exposed.
-template <class TensorDst, class TensorSrc>
+template <uint32_t RowAlignment = 8U, class TensorDst, class TensorSrc>
 __aicore__ inline void CopyFusedSegmentToUB(TensorDst& dst, TensorSrc& src, uint32_t rowOffset, uint32_t rows,
                                             uint32_t totalRows, uint32_t colOffset, uint32_t cols)
 {
-    const uint32_t split = RoundUp(totalRows, 8U) / 2U;
+    const uint32_t split = RoundUp(totalRows, RowAlignment) / 2U;
     for (uint32_t sub = 0U; sub < 2U; ++sub) {
         const uint32_t base = sub == 0U ? 0U : split;
         const uint32_t limit = sub == 0U ? split : totalRows;

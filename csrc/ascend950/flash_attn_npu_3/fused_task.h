@@ -74,6 +74,7 @@ struct Shape {
 //   bit0 S_MAJOR: Q tiles vary fastest, head tasks otherwise
 //   bit1 SNAKE:   causal walk from the heaviest Q tile down, with odd waves reversed
 //   bit2 CONTIGUOUS: dense unmasked prefill, per-core contiguous task ranges with heads fastest inside a range
+//   bit3 LOCAL: group causal tasks by KV working set
 constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
 constexpr uint32_t TASK_ORDER_SNAKE = 2U;
 constexpr uint32_t TASK_ORDER_CONTIGUOUS = 4U;
@@ -112,6 +113,89 @@ FA950_TASK_INLINE uint32_t CausalDnOrder(uint32_t mode, uint32_t maxQ, uint32_t 
     return Min(cores, kvHeads) > (width ? width : 1U) ? mode | TASK_ORDER_LOCAL : mode;
 }
 
+// Cap the number of distinct KV heads one task may own without losing a core wave.
+//
+// Fusing KV heads is only free when the fused grid still fills whole core waves.
+// With batch = cores + 1 the fat grid needs a second wave for one leftover task
+// and that core then runs two tasks while every other core idles: measured
+// B=28 -> 29 decode (GQA 4 KV heads) 25us -> 36us. Walk down from the fat end and
+// keep the grid with the best wave fill; ties keep the fatter task, and the fat
+// grid is kept outright once it fills a wave (or when narrowing does not buy
+// enough fill to pay the extra per-task fixed cost).
+// Percent of the launched slots that carry a task (100 == whole core waves).
+FA950_TASK_INLINE uint32_t HeadGroupFillPercent(uint32_t batch, uint32_t kvHeads, uint32_t cores, uint32_t groups)
+{
+    const uint64_t tasks = static_cast<uint64_t>(batch) * CeilDiv(kvHeads, groups);
+    const uint64_t waves = (tasks + cores - 1U) / cores;
+    return static_cast<uint32_t>(tasks * 100U / (waves * cores));
+}
+
+FA950_TASK_INLINE uint32_t HeadGroupBudget(uint32_t batch, uint32_t kvHeads, uint32_t cores)
+{
+    if (batch == 0U || kvHeads <= 1U || cores < 2U) {
+        return 1U;
+    }
+    const uint64_t parallel = static_cast<uint64_t>(batch) * kvHeads;
+    const uint32_t fatGroups = static_cast<uint32_t>(parallel / cores);
+    if (fatGroups < 2U) {
+        return 1U;
+    }
+    const uint32_t fat = fatGroups < kvHeads ? fatGroups : kvHeads;
+    constexpr uint32_t kFullFillPercent = 90U;
+    constexpr uint32_t kMinFillGainPercent = 15U;
+    const uint32_t fatFill = HeadGroupFillPercent(batch, kvHeads, cores, fat);
+    if (fatFill >= kFullFillPercent) {
+        return fat;
+    }
+    uint32_t best = fat;
+    uint32_t bestFill = fatFill;
+    for (uint32_t groups = fat - 1U; groups >= 1U; --groups) {
+        const uint32_t fill = HeadGroupFillPercent(batch, kvHeads, cores, groups);
+        if (fill > bestFill) {
+            best = groups;
+            bestFill = fill;
+        }
+        if (groups == 1U) {
+            break;
+        }
+    }
+    if (bestFill < fatFill + kMinFillGainPercent) {
+        return fat;
+    }
+    return best;
+}
+
+inline uint32_t MultiTileBudget(uint32_t budget, uint32_t groupSize, bool multipleKvTiles)
+{
+    if (groupSize != 1U || !multipleKvTiles || budget <= 4U) {
+        return budget;
+    }
+    // Retain four independent waves of head work on multi-panel MHA. Each
+    // distinct KV head in a task is issued serially, even when its Q is short.
+    const uint32_t perWave = CeilDiv(budget, 4U);
+    return perWave < 4U ? perWave : 4U;
+}
+
+// Zero keeps the original task grid for cached plans, paged caches, SWA,
+// D512 and quantized kernels. A positive value selects dense DN task fusion.
+inline uint32_t DnGroupBudget(uint32_t batch, uint32_t kvHeads, uint32_t cores, uint32_t group,
+                              uint32_t maxKv, uint32_t maskType, bool paged, bool quantized,
+                              uint32_t dim, uint32_t dimV)
+{
+    if (paged || quantized || maskType > 1U || dim > 256U || dimV > 256U) {
+        return 0U;
+    }
+    return MultiTileBudget(HeadGroupBudget(batch, kvHeads, cores), group, maxKv > 128U);
+}
+
+// Each KV head must start on a full 16-row fractal in Q, P and L0C.
+// Pad the per-head pitch only inside the fused unit, never in GM.
+FA950_TASK_INLINE uint32_t DnRowPitch(uint32_t rows, uint32_t group)
+{
+    const uint32_t alignment = 16U / Min(16U, group & (0U - group));
+    return CeilDiv(rows, alignment) * alignment;
+}
+
 FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t tile)
 {
     return tile > group ? CeilDiv(heads, tile) : (heads / group) * CeilDiv(group, tile);
@@ -119,7 +203,7 @@ FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t ti
 
 FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, uint32_t qTile, uint32_t batch,
                                   uint32_t cores, bool fixedLayout, bool quantized = false, bool allowCrossGroup = true,
-                                  bool tinyKv = false)
+                                  bool tinyKv = false, uint32_t dnBudget = 0U)
 {
     const uint32_t group = heads / kvHeads;
     Shape s{};
@@ -131,6 +215,22 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
     s.tailHeadTile =
         s.tailRows ? (quantized ? LegacyHeadTile(s.tailRows, group, qTile) : HeadTile(s.tailRows, group, qTile, true))
                    : 1U;
+    if (dnBudget != 0U) {
+        s.tailHeadTasks = s.tailRows ? HeadTasks(heads, group, s.tailHeadTile) : 0U;
+        if (s.tailRows && dnBudget > 1U && group <= qTile / s.tailRows) {
+            // DN emits one FixPipe per merged unit. Never split a KV group.
+            const uint32_t pitch = DnRowPitch(s.tailRows, group);
+            const uint32_t capacity = Min(64U, qTile) / (pitch * group);
+            const uint32_t limit = Min(capacity, Min(dnBudget, CeilDiv(32U, group)));
+            if (limit > 1U) {
+                const uint32_t groups = CeilDiv(kvHeads, CeilDiv(kvHeads, limit));
+                s.tailHeadTile = groups * group;
+                s.tailHeadTasks = CeilDiv(kvHeads, groups);
+            }
+        }
+        s.totalTasks = s.fullTasks + s.tailHeadTasks;
+        return s;
+    }
     // On 950, serial segment GEMMs can outweigh vector fusion for a long-Q
     // tail. Keep cross-group fusion for short Q; GQA tails still merge within
     // their KV group. Cross-group fusion merges *distinct* KV heads, so for
@@ -194,8 +294,14 @@ FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32
     if (tail) {
         headTask = index - s.fullTasks;
         qBlock = s.fullBlocks;
-    } else if ((orderMode & TASK_ORDER_LOCAL) != 0U && s.fullBlocks > 1U && cores > 1U &&
-               s.fullTasks >= cores) {
+    } else if (s.fullTasks < cores && s.fullBlocks > 1U && group == 1U &&
+               (orderMode & (TASK_ORDER_SNAKE | TASK_ORDER_LOCAL)) != 0U) {
+        headTask = index / s.fullBlocks;
+        qBlock = index % s.fullBlocks;
+        if ((batchIndex & 1U) != 0U) {
+            qBlock = s.fullBlocks - 1U - qBlock;
+        }
+    } else if ((orderMode & TASK_ORDER_LOCAL) != 0U && s.fullBlocks > 1U && cores > 1U) {
         // Mirror complete odd waves as in SNAKE, then walk Q descending inside
         // each head group. The last group can be narrower than a full group.
         const uint32_t wave = index / cores;
@@ -208,21 +314,29 @@ FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32
         const uint32_t offset = p - first * s.fullBlocks;
         qBlock = s.fullBlocks - 1U - offset / active;
         headTask = first + offset % active;
-    } else if ((orderMode & TASK_ORDER_SNAKE) != 0U && cores > 1U && s.fullBlocks > 1U) {
-        // Causal tasks cost one extra KV tile per Q-tile step, so walk Q tiles from the
-        // heaviest down and reverse the lane order on odd waves. Every core gets one task
-        // per wave (index % cores), so pairing a light wave with a heavy one evens the
-        // per-core total; waves that straddle the task count are left in order.
-        uint32_t p = index;
-        const uint32_t wave = p / cores;
-        if ((wave + 1U) * cores <= s.fullTasks) {
-            const uint32_t lane = p - wave * cores;
-            p = wave * cores + ((wave & 1U) != 0U ? (cores - 1U - lane) : lane);
+        if (s.fullTasks < cores && (batchIndex & 1U) != 0U) {
+            qBlock = s.fullBlocks - 1U - qBlock;
         }
-        // fullTasks < cores: alternate Q-tile direction per batch so adjacent batches balance load.
-        const uint32_t qStep = p / s.fullHeadTasks;
-        const bool reverse = s.fullTasks < cores ? (batchIndex & 1U) != 0U : true;
-        qBlock = reverse ? s.fullBlocks - 1U - qStep : qStep;
+    } else if ((orderMode & TASK_ORDER_SNAKE) != 0U && cores > 1U && s.fullBlocks > 1U) {
+        // A batch can begin partway through a wave. Pair heavy and light
+        // tiles on the actual core, reversing incomplete final layers in place.
+        uint32_t p = index;
+        if (s.fullTasks >= cores) {
+            const uint32_t rem = s.fullTasks % cores;
+            const uint32_t layer = index / cores;
+            const uint32_t lane = index % cores;
+            if (layer < s.fullTasks / cores) {
+                const uint32_t core = ((batchIndex % cores) * rem + lane) % cores;
+                const uint32_t pos = ((layer + batchIndex) & 1U) ? cores - 1U - core : core;
+                p = layer * cores + pos;
+            } else {
+                p = layer * cores + rem - 1U - lane;
+            }
+        }
+        qBlock = s.fullBlocks - 1U - p / s.fullHeadTasks;
+        if (s.fullTasks < cores && (batchIndex & 1U) != 0U) {
+            qBlock = s.fullBlocks - 1U - qBlock;
+        }
         headTask = p % s.fullHeadTasks;
     } else {
         const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && s.fullBlocks > 1U;

@@ -98,7 +98,8 @@ struct FAInferTilingData {
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
 
-    uint64_t padding1;
+    // Former padding word. A zero value selects the legacy task grid.
+    uint64_t dnHeadGroupBudget = 0U;
     uint64_t padding2;
     uint32_t fusedCrossGroup;
     int64_t preToken = 0;
@@ -235,9 +236,9 @@ struct FAInferTilingData {
         return workSpaceSize;
     }
 
-    uint64_t get_padding1() const
+    uint64_t get_dnHeadGroupBudget() const
     {
-        return padding1;
+        return dnHeadGroupBudget;
     }
     uint64_t get_padding2() const
     {
@@ -344,9 +345,9 @@ struct FAInferTilingData {
         workSpaceSize = value;
     }
 
-    void set_padding1(uint64_t value)
+    void set_dnHeadGroupBudget(uint64_t value)
     {
-        padding1 = value;
+        dnHeadGroupBudget = value;
     }
     void set_padding2(uint64_t value)
     {

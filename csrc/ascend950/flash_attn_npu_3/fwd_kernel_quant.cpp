@@ -64,7 +64,7 @@ static constexpr uint32_t CUBE_MATRIX_BLOCK = 16;
 
 template <class BlockMmadQK, class EpilogueOnlineSoftmax, class BlockMmadPV, class EpilogueRescaleO, Format qFormat,
           Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape, MaskCategory maskCategory,
-          CacheLayout cacheLayout, bool LseMode>
+          CacheLayout cacheLayout, bool LseMode, uint32_t ColBlocks>
 class FAIKernel950 {
   public:
     using ArchTag = typename BlockMmadQK::ArchTag;
@@ -617,7 +617,7 @@ class FAIKernel950 {
                         swaQSeqlen = static_cast<uint32_t>(qSeqlen);
                         swaQSTileStart = static_cast<uint32_t>(qSTileStart);
                     }
-                    epilogueRescaleO.template operator()<LseMode>(
+                    epilogueRescaleO.template operator()<LseMode, ColBlocks>(
                         gmOTensorTla, gLse[lseOffset], actualBlockShapePV, curTileMod, pipelineTileSeqNow,
                         (kvSTileRelIdxNow == 0), (kvSTileRelIdxNow == kvSLoopCount - 1), pvReadyFlag, true,
                         fmRowsPerHead, qSBlockSize, qNBlockSize, lseHeadStride, static_cast<uint32_t>(strideO), embedV_,
@@ -861,7 +861,7 @@ class FAIKernel950 {
 };
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 // SyncAll<false> in the kernel body requires batch-mode scheduling; without it,
 // concurrent streams running other sync kernels can deadlock on core allocation.
 __schedmode__(1) CATLASS_GLOBAL
@@ -917,7 +917,7 @@ __schedmode__(1) CATLASS_GLOBAL
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;
 
     using Kernel = FAIKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, qFormat, kvFormat,
-                                kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode>;
+                                kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode, ColBlocks>;
     FAIKernelParams params{q,
                            k,
                            v,
