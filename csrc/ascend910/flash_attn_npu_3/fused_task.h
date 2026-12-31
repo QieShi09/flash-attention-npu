@@ -47,16 +47,23 @@ inline bool EnoughScans(int64_t q, int64_t k, int64_t group, bool causal, int64_
 }
 
 // Minimum number of visible scans of one KV head. Zero keeps the original ND layout.
-inline uint32_t NzMinScans(int64_t dim, int64_t heads, int64_t k)
+inline uint32_t NzMinScans(int64_t dim, int64_t heads, int64_t k, bool denseMha = false)
 {
+    // With a single head the two traversal orders are identical.
+    const bool sMajorMha = denseMha && heads > 1;
     if (dim % C0 != 0) {
-        return 2;
+        return sMajorMha ? 4 : 2;
     }
-    if (dim != 256 && (dim != 128 || heads > 1)) {
-        return 16;
+    if (heads == 1 && (dim == 128 || dim == 256)) {
+        // Both 16-bit planes for a single batch and KV head.
+        return 4 * k * dim >= (128LL << 20) ? 256 : 0;
     }
-    // Both BF16 planes for a single batch and KV head.
-    return heads == 1 && 4 * k * dim >= (128LL << 20) ? 256 : 0;
+    if (dim == 256) {
+        // At D256, packing paid off only at multiples of a 16 KiB source stride and bounded KV lengths.
+        const int64_t pitchBytes = heads * dim * sizeof(uint16_t);
+        return sMajorMha && pitchBytes % (16 * 1024) == 0 && k <= 65536 ? 64 : 0;
+    }
+    return sMajorMha && dim != 128 ? 8 : 16;
 }
 
 inline int64_t NzWidth(int64_t dim)
@@ -80,6 +87,16 @@ FA_TASK_INLINE uint32_t Max(uint32_t a, uint32_t b)
 FA_TASK_INLINE uint32_t CeilDiv(uint32_t a, uint32_t b)
 {
     return (a + b - 1) / b;
+}
+
+// Keep the existing single-wave policy and preserve the number of waves.
+inline uint32_t WaveCores(uint32_t cores, uint64_t tasks)
+{
+    if (cores == 0 || tasks <= cores) {
+        return cores;
+    }
+    const uint64_t waves = 1 + (tasks - 1) / cores;
+    return static_cast<uint32_t>(1 + (tasks - 1) / waves);
 }
 
 // Task rotation with taskIdx += coreNum: one core revisits the same task class

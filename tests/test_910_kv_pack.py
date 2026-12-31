@@ -44,6 +44,11 @@ def _check_rows(torch, q, k, v, out, lse, causal):
         (2, False, 1027, 2049, 8, 2, 72),  # partial Q and one valid KV row in the last strip
         (3, True, 1024, 2111, 8, 2, 72),  # 63 valid rows in the last strip
         (4, False, 1024, 2112, 2, 2, 72),  # complete strips but a partial V tile
+        # S-major full MHA tiles followed by a partial Q tile in each batch.
+        (2, False, 259, 513, 5, 5, 128),  # ND
+        (3, False, 2049, 2055, 3, 3, 128),  # NZ at 16 full scans
+        (4, False, 513, 1025, 4, 4, 72),  # NZ with padding at four full scans
+        (2, False, 1025, 2049, 2, 2, 192),  # NZ at eight full scans
         (2, True, 4096, 8192, 1, 1, 192),  # packed KV with partial causal V tiles
         (3, True, 1024, 2048, 8, 2, 128),  # packed causal GQA
         (4, True, 4608, 4096, 2, 2, 72),  # packed KV with fully masked leading tiles

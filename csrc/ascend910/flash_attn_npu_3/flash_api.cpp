@@ -101,7 +101,9 @@ inline Staged Prepare(const at::Tensor& query, const at::Tensor& key, const at::
         (!tnd && !table.defined() && (key.size(0) != batch || key.size(1) != k))) {
         return {};
     }
-    uint32_t minScans = NzMinScans(dim, heads, k);
+    // Cache calls omit query. Keep their scan thresholds separate from dense BSND attention.
+    const bool denseMha = query.defined() && !tnd && !table.defined() && !causal && qHeads == heads;
+    uint32_t minScans = NzMinScans(dim, heads, k, denseMha);
     if (minScans == 0) {
         return {};
     }
@@ -624,7 +626,12 @@ std::vector<at::Tensor> mha_fwd(
         if (denseAttention && !is_local) {
             staged = fa_pack::Prepare(q, k, v, batch_size, kvSeqlenBound, seqlen_q, num_heads, is_causal);
         }
-        launchBlockDim = blockDim;
+        // Fixed dense metadata uses the same fused shape on the AICPU.
+        // Never read back a device-generated schedule to choose the launch width.
+        if (!is_varlen_q && !seqused_q_ && !paged_KV && !appendKV && !mlaDecodePerfShape) {
+            const auto shape = fa_fused::MakeTaskShape(seqlen_q, num_heads, num_heads_k, batch_size, blockDim, true);
+            launchBlockDim = fa_fused::WaveCores(blockDim, static_cast<uint64_t>(batch_size) * shape.totalTasks);
+        }
         if (mlaDecodePerfShape && !is_local) {
             const uint32_t groupSize = static_cast<uint32_t>(num_heads / num_heads_k);
             const uint32_t qNBlockTile = fa_split::GetQNBlockTile(1U, groupSize, true);
@@ -785,8 +792,11 @@ std::vector<at::Tensor> mha_fwd(
             if (needCoreNum != 0) {
                 launchBlockDim = needCoreNum;
             }
-        } else if ((paged_KV || seqused_k_.has_value() || appendKV) && totalTaskNum > 0U) {
-            launchBlockDim = std::min(blockDim, totalTaskNum);
+        } else if (totalTaskNum > 0U) {
+            if (paged_KV || seqused_k_.has_value() || appendKV) {
+                launchBlockDim = std::min(blockDim, totalTaskNum);
+            }
+            launchBlockDim = fa_fused::WaveCores(launchBlockDim, totalTaskNum);
         }
         tiling_cpu_ptr->shapeCoreNum = blockDim;
 

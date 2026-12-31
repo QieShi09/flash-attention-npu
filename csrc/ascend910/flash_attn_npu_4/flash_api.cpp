@@ -102,7 +102,9 @@ inline Staged Prepare(const at::Tensor& query, const at::Tensor& key, const at::
         (!tnd && !table.defined() && (key.size(0) != batch || key.size(1) != k))) {
         return {};
     }
-    uint32_t minScans = NzMinScans(dim, heads, k);
+    // Cache calls omit query. Keep their scan thresholds separate from dense BSND attention.
+    const bool denseMha = query.defined() && !tnd && !table.defined() && !causal && qHeads == heads;
+    uint32_t minScans = NzMinScans(dim, heads, k, denseMha);
     if (minScans == 0) {
         return {};
     }
@@ -741,8 +743,7 @@ std::vector<at::Tensor> mha_fwd(
                 launchBlockDim = needCoreNum;
             }
         } else if (totalTaskNum > 0U) {
-            // Non-FD: one task per AICore, so idle cores need not be launched.
-            launchBlockDim = std::min(blockDim, totalTaskNum);
+            launchBlockDim = fa_fused::WaveCores(std::min(blockDim, totalTaskNum), totalTaskNum);
         }
         // Fused task geometry is built from the full core count; keep that
         // independent of the (possibly shrunken) launch size.
