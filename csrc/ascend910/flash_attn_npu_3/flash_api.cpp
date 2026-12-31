@@ -79,6 +79,30 @@ struct Staged {
     }
 };
 
+// Only large packs pay for memory queries. A cached block and free HBM
+// cannot be joined into one allocation. The allocation itself can still race.
+inline bool CanAllocateLargePack(int device, size_t bytes)
+{
+    namespace allocator = c10_npu::NPUCachingAllocator;
+    try {
+        size_t cached = 0, largest = 0;
+        allocator::cacheInfo(device, &cached, &largest);
+        if (largest > bytes) {
+            return true;
+        }
+        size_t free = 0, total = 0;
+        if (aclrtGetMemInfo(ACL_HBM_MEM, &free, &total) != ACL_SUCCESS || bytes >= free) {
+            return false;
+        }
+        const size_t limit = static_cast<size_t>(allocator::getMemoryFraction(device) * total);
+        const size_t reserved = allocator::getDeviceStats(device).reserved_bytes[0].current;
+        return reserved < limit && bytes < limit - reserved;
+    } catch (const c10::Error&) {
+        // An allocator without memory statistics must still support ND attention.
+        return false;
+    }
+}
+
 // For TND, q and k are upper bounds for allocating the optional buffer.
 // The device checks reuse across the actual sequences before packing.
 inline Staged Prepare(const at::Tensor& query, const at::Tensor& key, const at::Tensor& value, int64_t batch, int64_t k,
@@ -110,9 +134,6 @@ inline Staged Prepare(const at::Tensor& query, const at::Tensor& key, const at::
     const int64_t width = NzWidth(dim);
     const int64_t rows = (k + V_ROWS - 1) / V_ROWS * V_ROWS;
     const int64_t bytesPerBatch = 4 * heads * rows * width;
-    if (batch > (4LL << 30) / bytesPerBatch) {
-        return {};
-    }
     // Only dense inference can use the lower threshold within the smaller memory budget.
     if (minScans < 16) {
         const bool dense = query.defined() &&
@@ -126,6 +147,16 @@ inline Staged Prepare(const at::Tensor& query, const at::Tensor& key, const at::
     }
     if (!EnoughScans(q, k, qHeads / heads, causal, minScans)) {
         return {};
+    }
+    if (batch > (4LL << 30) / bytesPerBatch) {
+        // PackBeforeAttention uses 32-bit token and strip counters. Leave room for the final worker stride.
+        const int64_t tokens = batch * rows;
+        if (tokens > UINT32_MAX || tokens / PACK_ROWS * heads * 2 > INT32_MAX) {
+            return {};
+        }
+        if (!CanAllocateLargePack(key.get_device(), batch * bytesPerBatch)) {
+            return {};
+        }
     }
     Staged staged;
     try {
